@@ -1,0 +1,498 @@
+"""End-to-end async tests for LuxPowerClient using a local fake TCP inverter."""
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+import struct
+
+import pytest
+
+from pyluxpower import (
+    FRAME_PREFIX,
+    DeviceFunction,
+    GenericLXPModel,
+    HeartbeatPacket,
+    HoldRegister,
+    InputData,
+    LuxPowerClient,
+    LuxPowerCommandError,
+    LuxPowerConnectionError,
+    LuxPowerProtocolError,
+    LuxPowerTimeoutError,
+    LXP6KHybridModel,
+    PacketDecoder,
+    ReadParamPacket,
+    TcpFunction,
+    TimeSlot,
+    TimeSlotType,
+    TranslatedDataPacket,
+    WriteParamPacket,
+    build_frame,
+    crc16_modbus_bytes,
+)
+
+DATALOG = "2222222222"
+SERIAL = "5555555555"
+
+
+def make_inverter_td_reply(
+    device_function: DeviceFunction,
+    register: int,
+    values: bytes,
+    *,
+    datalog: str = DATALOG,
+    serial: str = SERIAL,
+) -> bytes:
+    """Build an authentic inverter->client TranslatedData reply frame (protocol 2)."""
+    if device_function in (DeviceFunction.READ_HOLD, DeviceFunction.READ_INPUT):
+        inner = (
+            bytes((1, int(device_function)))
+            + serial.encode("ascii")
+            + struct.pack("<HB", register, len(values))
+            + values
+        )
+    else:
+        inner = (
+            bytes((1, int(device_function)))
+            + serial.encode("ascii")
+            + struct.pack("<H", register)
+            + values
+        )
+    body = struct.pack("<H", len(inner) + 2) + inner + crc16_modbus_bytes(inner)
+    return (
+        FRAME_PREFIX
+        + struct.pack("<HHBB", 2, 12 + len(body), 1, int(TcpFunction.TRANSLATED_DATA))
+        + datalog.encode("ascii")
+        + body
+    )
+
+
+def make_inverter_error_reply(
+    error_code: int, register: int, *, datalog: str = DATALOG, serial: str = SERIAL
+) -> bytes:
+    inner = (
+        bytes((1, error_code))
+        + serial.encode("ascii")
+        + struct.pack("<H", register)
+        + b"\x03\x00"
+    )
+    body = struct.pack("<H", len(inner) + 2) + inner + crc16_modbus_bytes(inner)
+    return (
+        FRAME_PREFIX
+        + struct.pack("<HHBB", 2, 12 + len(body), 1, int(TcpFunction.TRANSLATED_DATA))
+        + datalog.encode("ascii")
+        + body
+    )
+
+
+def make_read_param_reply(register: int, values: bytes) -> bytes:
+    body = struct.pack("<HH", register, len(values)) + values
+    return (
+        FRAME_PREFIX
+        + struct.pack("<HHBB", 2, 12 + len(body), 1, int(TcpFunction.READ_PARAM))
+        + DATALOG.encode("ascii")
+        + body
+    )
+
+
+def make_write_param_reply(register: int, value: int) -> bytes:
+    body = bytes((register,)) + struct.pack("<H", value)
+    return (
+        FRAME_PREFIX
+        + struct.pack("<HHBB", 2, 12 + len(body), 1, int(TcpFunction.WRITE_PARAM))
+        + DATALOG.encode("ascii")
+        + body
+    )
+
+
+class FakeInverterServer:
+    """Minimal asyncio TCP fake inverter for testing client behavior."""
+
+    def __init__(
+        self,
+        handler: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
+        | None = None,
+    ) -> None:
+        self._custom_handler = handler
+        self.server: asyncio.Server | None = None
+        self.port: int = 0
+        self.received_packets: list[object] = []
+        self.holdings: dict[int, int] = {
+            12: struct.unpack("<H", bytes((26, 12)))[0],
+            13: struct.unpack("<H", bytes((18, 10)))[0],
+            14: struct.unpack("<H", bytes((30, 0)))[0],
+            21: 0,
+            68: struct.unpack("<H", bytes((1, 0)))[0],
+            69: struct.unpack("<H", bytes((5, 30)))[0],
+        }
+        self.params: dict[int, int] = {0: 300}
+        self.echo_override: dict[int, int] = {}
+        self.write_param_reply_value: int = 0
+
+    async def __aenter__(self) -> "FakeInverterServer":
+        self.server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
+        sock = self.server.sockets[0]
+        self.port = int(sock.getsockname()[1])
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()
+
+    async def _handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        if self._custom_handler is not None:
+            await self._custom_handler(reader, writer)
+            return
+
+        decoder = PacketDecoder()
+        try:
+            while chunk := await reader.read(4096):
+                for pkt in decoder.feed(chunk):
+                    self.received_packets.append(pkt)
+                    reply = self._build_reply(pkt)
+                    if reply is not None:
+                        writer.write(reply)
+                        await writer.drain()
+        finally:
+            writer.close()
+
+    def _build_reply(self, pkt: object) -> bytes | None:
+        if isinstance(pkt, HeartbeatPacket):
+            return None
+        if isinstance(pkt, ReadParamPacket):
+            val = self.params.get(pkt.register, 0)
+            return make_read_param_reply(pkt.register, struct.pack("<H", val))
+        if isinstance(pkt, WriteParamPacket):
+            self.params[pkt.register] = pkt.first_u16()
+            return make_write_param_reply(pkt.register, self.write_param_reply_value)
+        if not isinstance(pkt, TranslatedDataPacket):
+            return None
+
+        if pkt.device_function == DeviceFunction.READ_INPUT:
+            count = pkt.first_u16()
+            payload = bytearray(count * 2)
+            if pkt.register == 0:
+                struct.pack_into("<H", payload, 0, 0x04)
+                struct.pack_into("<b", payload, 10, 75)
+            return make_inverter_td_reply(
+                DeviceFunction.READ_INPUT, pkt.register, bytes(payload)
+            )
+        if pkt.device_function == DeviceFunction.READ_HOLD:
+            count = pkt.first_u16()
+            raw = b"".join(
+                struct.pack("<H", self.holdings.get(pkt.register + i, 0))
+                for i in range(count)
+            )
+            return make_inverter_td_reply(DeviceFunction.READ_HOLD, pkt.register, raw)
+        if pkt.device_function == DeviceFunction.WRITE_SINGLE:
+            val = pkt.first_u16()
+            self.holdings[pkt.register] = val
+            echo = self.echo_override.get(pkt.register, val)
+            return make_inverter_td_reply(
+                DeviceFunction.WRITE_SINGLE, pkt.register, struct.pack("<H", echo)
+            )
+        # WRITE_MULTI
+        for reg, val in pkt.pairs():
+            self.holdings[reg] = val
+        reg_count = struct.pack("<H", len(pkt.values) // 2)
+        return make_inverter_td_reply(
+            DeviceFunction.WRITE_MULTI, pkt.register, reg_count
+        )
+
+
+async def test_client_poll_and_commands_lxp6k() -> None:
+    received_inputs: list[InputData] = []
+    holding_updates: list[dict[int, int]] = []
+
+    async def on_input(data: InputData) -> None:
+        received_inputs.append(data)
+
+    async with FakeInverterServer() as srv:
+        async with LuxPowerClient(
+            host="127.0.0.1",
+            port=srv.port,
+            datalog=DATALOG,
+            serial=SERIAL,
+            model="lxp_6k_hybrid",
+            read_timeout=0,
+            on_input_data=on_input,
+            on_holding_update=holding_updates.append,
+        ) as client:
+            assert client.connected is True
+            assert isinstance(client.model, LXP6KHybridModel)
+            await client.connect()  # idempotent when already connected
+
+            inputs = await client.poll_inputs()
+            assert inputs.status == 0x04
+            assert inputs.soc == 75
+            assert client.inputs == inputs
+            assert len(received_inputs) == 1
+
+            holdings = await client.read_all_holdings()
+            assert client.holdings is holdings
+            assert holdings.get(21) == 0
+            assert len(holding_updates) >= 6
+
+            # Bitmask commands
+            val = await client.set_ac_charge(True)
+            assert val == (1 << 7)
+            val = await client.set_charge_priority(True)
+            assert val == ((1 << 7) | (1 << 11))
+            val = await client.set_forced_discharge(True)
+            assert val == ((1 << 7) | (1 << 10) | (1 << 11))
+            val = await client.set_ac_charge(False)
+            assert val == ((1 << 10) | (1 << 11))
+
+            # Time slots
+            slot = await client.read_time_slot(TimeSlotType.AC_CHARGE, 1)
+            assert slot == TimeSlot(1, 0, 5, 30)
+            new_slot = TimeSlot(2, 15, 6, 45)
+            assert (
+                await client.set_time_slot(TimeSlotType.AC_FIRST, 2, new_slot)
+                == new_slot
+            )
+            assert await client.read_time_slot(TimeSlotType.AC_FIRST, 2) == new_slot
+
+            with pytest.raises(ValueError, match="Invalid time slot"):
+                await client.read_time_slot(TimeSlotType.AC_CHARGE, 9)
+            with pytest.raises(ValueError, match="Invalid time slot"):
+                await client.set_time_slot(TimeSlotType.AC_CHARGE, 0, new_slot)
+
+            # Param read/write
+            assert await client.read_param(0) == {0: 300}
+            await client.write_param(7, 500)
+            assert srv.params[7] == 500
+
+            srv.write_param_reply_value = 1
+            with pytest.raises(LuxPowerCommandError, match="Failed to set param"):
+                await client.write_param(7, 501)
+
+            # Write holding mismatch
+            srv.echo_override[66] = 99
+            with pytest.raises(LuxPowerCommandError, match="Failed to set holding"):
+                await client.write_holding(HoldRegister.AC_CHARGE_POWER_CMD, 80)
+
+            # Time read and sync
+            inv_dt = await client.read_time()
+            assert inv_dt == datetime(2026, 12, 18, 10, 30, 0)
+            assert await client.sync_time(datetime(2026, 12, 18, 10, 31, 0)) is False
+            assert await client.sync_time(datetime(2026, 12, 18, 11, 0, 0)) is True
+            assert await client.read_time() == datetime(2026, 12, 18, 11, 0, 0)
+
+        assert client.connected is False
+
+
+async def test_client_default_model_and_generic_poll() -> None:
+    async with FakeInverterServer() as srv:
+        client = LuxPowerClient("127.0.0.1", DATALOG, SERIAL, port=srv.port)
+        assert isinstance(client.model, GenericLXPModel)
+        await client.connect()
+        data = await client.poll_inputs()
+        assert data.v_gen == 0.0
+        await client.disconnect()
+
+    async with FakeInverterServer() as srv:
+        explicit = LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            model=LXP6KHybridModel(),
+        )
+        assert isinstance(explicit.model, LXP6KHybridModel)
+
+
+async def test_client_heartbeats_push_and_hold() -> None:
+    pushed: list[InputData] = []
+    hb_echoed = asyncio.Event()
+
+    async def server_flow(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        # Send heartbeat to client
+        writer.write(build_frame(HeartbeatPacket(datalog=DATALOG)))
+        # Push ReadInputAll (254B) and a ReadHold update
+        writer.write(
+            make_inverter_td_reply(DeviceFunction.READ_INPUT, 0, b"\x00" * 254)
+        )
+        writer.write(make_inverter_td_reply(DeviceFunction.READ_HOLD, 50, b"\x01\x00"))
+        await writer.drain()
+
+        decoder = PacketDecoder()
+        while chunk := await reader.read(4096):
+            for pkt in decoder.feed(chunk):
+                if isinstance(pkt, HeartbeatPacket):
+                    hb_echoed.set()
+                elif isinstance(pkt, TranslatedDataPacket):
+                    # Send an interleaved heartbeat while a command is pending
+                    writer.write(build_frame(HeartbeatPacket(datalog=DATALOG)))
+                    writer.write(
+                        make_inverter_td_reply(
+                            DeviceFunction.READ_HOLD, pkt.register, b"\x02\x00"
+                        )
+                    )
+                    await writer.drain()
+        writer.close()
+
+    async with (
+        FakeInverterServer(server_flow) as srv,
+        LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            heartbeats=True,
+            on_input_data=pushed.append,
+        ) as client,
+    ):
+        await asyncio.wait_for(hb_echoed.wait(), timeout=2.0)
+        assert len(pushed) == 1
+        assert client.holdings.get(50) == 1
+        assert await client.read_holding(51) == {51: 2}
+
+    # With heartbeats=False, client must NOT echo heartbeat back
+    echoed_unexpectedly = False
+
+    async def server_no_echo(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal echoed_unexpectedly
+        writer.write(build_frame(HeartbeatPacket(datalog=DATALOG)))
+        await writer.drain()
+        try:
+            data = await asyncio.wait_for(reader.read(1024), timeout=0.1)
+            if data:
+                echoed_unexpectedly = True
+        except TimeoutError:
+            pass
+        writer.close()
+
+    async with (
+        FakeInverterServer(server_no_echo) as srv,
+        LuxPowerClient("127.0.0.1", DATALOG, SERIAL, port=srv.port, heartbeats=False),
+    ):
+        await asyncio.sleep(0.15)
+        assert echoed_unexpectedly is False
+
+
+async def test_client_errors_timeouts_and_disconnects() -> None:
+    # 1. Connect error and disconnected command error
+    client_bad = LuxPowerClient("127.0.0.1", DATALOG, SERIAL, port=1)
+    with pytest.raises(LuxPowerConnectionError):
+        await client_bad.connect()
+    with pytest.raises(LuxPowerConnectionError):
+        await client_bad.read_holding(21)
+
+    # 2. Device error reply (134) keeps connection alive
+    async def error_then_ok(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        decoder = PacketDecoder()
+        first = True
+        while chunk := await reader.read(4096):
+            for pkt in decoder.feed(chunk):
+                if isinstance(pkt, TranslatedDataPacket):
+                    if first:
+                        first = False
+                        writer.write(make_inverter_error_reply(134, pkt.register))
+                    else:
+                        writer.write(
+                            make_inverter_td_reply(
+                                DeviceFunction.READ_HOLD, pkt.register, b"\x2a\x00"
+                            )
+                        )
+                    await writer.drain()
+        writer.close()
+
+    async with (
+        FakeInverterServer(error_then_ok) as srv,
+        LuxPowerClient("127.0.0.1", DATALOG, SERIAL, port=srv.port) as client,
+    ):
+        with pytest.raises(LuxPowerCommandError, match="WRITE_SINGLE_ERROR"):
+            await client.write_holding(21, 1)
+        assert client.connected is True
+        assert await client.read_holding(21) == {21: 42}
+
+    # 3. Command timeout
+    async def silent_server(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.read(4096)
+        await asyncio.sleep(0.3)
+        writer.close()
+
+    async with (
+        FakeInverterServer(silent_server) as srv,
+        LuxPowerClient(
+            "127.0.0.1", DATALOG, SERIAL, port=srv.port, command_timeout=0.05
+        ) as client,
+    ):
+        with pytest.raises(LuxPowerTimeoutError, match="Timed out"):
+            await client.read_holding(21)
+
+    # 4. Read inactivity timeout triggers on_disconnect
+    disc_events: list[Exception | None] = []
+    disc_done = asyncio.Event()
+
+    def on_disc(exc: Exception | None) -> None:
+        disc_events.append(exc)
+        disc_done.set()
+
+    async with FakeInverterServer(silent_server) as srv:
+        client = LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            read_timeout=0.05,
+            on_disconnect=on_disc,
+        )
+        await client.connect()
+        await asyncio.wait_for(disc_done.wait(), timeout=1.0)
+        assert isinstance(disc_events[0], LuxPowerTimeoutError)
+        await client.disconnect()
+
+    # 5. Mid-command EOF fails pending future and triggers on_disconnect
+    disc_events.clear()
+    disc_done.clear()
+
+    async def drop_on_cmd(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.read(4096)
+        writer.close()
+
+    async with FakeInverterServer(drop_on_cmd) as srv:
+        client = LuxPowerClient(
+            "127.0.0.1", DATALOG, SERIAL, port=srv.port, on_disconnect=on_disc
+        )
+        await client.connect()
+        with pytest.raises(LuxPowerConnectionError):
+            await client.read_holding(21)
+        await asyncio.wait_for(disc_done.wait(), timeout=1.0)
+        assert isinstance(disc_events[0], LuxPowerConnectionError)
+        await client.disconnect()
+
+    # 6. Malformed frame triggers LuxPowerProtocolError on_disconnect
+    disc_events.clear()
+    disc_done.clear()
+
+    async def send_garbage(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        writer.write(b"\x00\x00\x00\x00\x00\x00")
+        await writer.drain()
+        await asyncio.sleep(0.1)
+        writer.close()
+
+    async with FakeInverterServer(send_garbage) as srv:
+        client = LuxPowerClient(
+            "127.0.0.1", DATALOG, SERIAL, port=srv.port, on_disconnect=on_disc
+        )
+        await client.connect()
+        await asyncio.wait_for(disc_done.wait(), timeout=1.0)
+        assert isinstance(disc_events[0], LuxPowerProtocolError)
+        await client.disconnect()

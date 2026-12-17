@@ -1,0 +1,474 @@
+"""Async TCP client for local communication with LuxPower inverters."""
+
+import asyncio
+from collections.abc import Callable
+from contextlib import suppress
+from datetime import datetime
+import inspect
+import socket
+import struct
+from typing import Any
+
+from pyluxpower.const import (
+    DEFAULT_COMMAND_TIMEOUT,
+    DEFAULT_PORT,
+    DEFAULT_READ_TIMEOUT,
+    TIME_SLOT_REGISTERS,
+    DeviceFunction,
+    HoldRegister,
+    Register21Bit,
+    TimeSlotType,
+)
+from pyluxpower.exceptions import (
+    LuxPowerCommandError,
+    LuxPowerConnectionError,
+    LuxPowerTimeoutError,
+)
+from pyluxpower.models import BaseInverterModel, GenericLXPModel, get_inverter_model
+from pyluxpower.packets import (
+    HeartbeatPacket,
+    Packet,
+    PacketDecoder,
+    ReadParamPacket,
+    TranslatedDataPacket,
+    WriteParamPacket,
+    build_frame,
+    validate_serial,
+)
+from pyluxpower.registers import HoldingState, InputAccumulator, InputData, TimeSlot
+
+type _PendingKey = tuple[type[Packet], str, DeviceFunction | None, int]
+type _Callback[T] = Callable[[T], Any]
+
+
+async def _invoke_callback[T](callback: _Callback[T] | None, arg: T) -> None:
+    if callback is None:
+        return
+    result = callback(arg)
+    if inspect.isawaitable(result):
+        await result
+
+
+def _reply_key(packet: Packet) -> _PendingKey:
+    if isinstance(packet, TranslatedDataPacket):
+        return (
+            TranslatedDataPacket,
+            packet.datalog,
+            packet.device_function,
+            packet.register,
+        )
+    if isinstance(packet, ReadParamPacket):
+        return (ReadParamPacket, packet.datalog, None, packet.register)
+    if isinstance(packet, WriteParamPacket):
+        return (WriteParamPacket, packet.datalog, None, packet.register)
+    return (HeartbeatPacket, packet.datalog, None, 0)
+
+
+class LuxPowerClient:
+    """Async TCP client supporting push telemetry, active polling, and commands."""
+
+    def __init__(
+        self,
+        host: str,
+        datalog: str,
+        serial: str,
+        *,
+        port: int = DEFAULT_PORT,
+        model: BaseInverterModel | str | None = None,
+        heartbeats: bool = False,
+        command_timeout: float = DEFAULT_COMMAND_TIMEOUT,
+        read_timeout: float = DEFAULT_READ_TIMEOUT,
+        on_input_data: _Callback[InputData] | None = None,
+        on_holding_update: _Callback[dict[int, int]] | None = None,
+        on_disconnect: _Callback[Exception | None] | None = None,
+    ) -> None:
+        validate_serial(datalog)
+        validate_serial(serial)
+
+        self._host = host
+        self._port = port
+        self._datalog = datalog
+        self._serial = serial
+        if model is None:
+            self._model: BaseInverterModel = GenericLXPModel()
+        elif isinstance(model, str):
+            self._model = get_inverter_model(model)
+        else:
+            self._model = model
+
+        self._heartbeats = heartbeats
+        self._command_timeout = command_timeout
+        self._read_timeout = read_timeout
+        self._on_input_data = on_input_data
+        self._on_holding_update = on_holding_update
+        self._on_disconnect = on_disconnect
+
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._decoder = PacketDecoder()
+        self._accumulator = InputAccumulator(
+            required_banks=self._model.capabilities.input_banks
+        )
+        self._inputs: InputData | None = None
+        self._holdings = HoldingState()
+        self._command_lock = asyncio.Lock()
+        self._pending: tuple[_PendingKey, asyncio.Future[Packet]] | None = None
+        self._closing = False
+
+    @property
+    def connected(self) -> bool:
+        """Return ``True`` if the TCP connection and reader task are active."""
+        return (
+            self._writer is not None
+            and not self._writer.is_closing()
+            and self._reader_task is not None
+            and not self._reader_task.done()
+        )
+
+    @property
+    def model(self) -> BaseInverterModel:
+        """Return the configured inverter model profile."""
+        return self._model
+
+    @property
+    def inputs(self) -> InputData | None:
+        """Return the latest complete merged telemetry snapshot."""
+        return self._inputs
+
+    @property
+    def holdings(self) -> HoldingState:
+        """Return the in-memory holding register cache."""
+        return self._holdings
+
+    async def __aenter__(self) -> "LuxPowerClient":
+        await self.connect()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.disconnect()
+
+    async def connect(self) -> None:
+        """Open TCP connection to the inverter datalogger and start reader loop."""
+        if self.connected:
+            return
+
+        self._closing = False
+        self._decoder.clear()
+        try:
+            reader, writer = await asyncio.open_connection(self._host, self._port)
+        except OSError as err:
+            raise LuxPowerConnectionError(
+                f"Failed to connect to {self._host}:{self._port}: {err}"
+            ) from err
+
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            with suppress(OSError):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
+        self._reader = reader
+        self._writer = writer
+        self._reader_task = asyncio.create_task(self._reader_loop())
+
+    async def disconnect(self) -> None:
+        """Close the TCP connection and stop background reader tasks."""
+        self._closing = True
+        task = self._reader_task
+        self._reader_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+        await self._close_transport()
+        self._fail_pending(LuxPowerConnectionError("Disconnected"))
+
+    async def _close_transport(self) -> None:
+        writer = self._writer
+        self._writer = None
+        self._reader = None
+        if writer is not None:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+    def _fail_pending(self, exc: Exception) -> None:
+        if self._pending is not None:
+            _, future = self._pending
+            if not future.done():
+                future.set_exception(exc)
+
+    async def _reader_loop(self) -> None:
+        disconnect_error: Exception | None = None
+        try:
+            while True:
+                assert self._reader is not None
+                if self._read_timeout > 0:
+                    try:
+                        chunk = await asyncio.wait_for(
+                            self._reader.read(4096), timeout=self._read_timeout
+                        )
+                    except TimeoutError as err:
+                        raise LuxPowerTimeoutError(
+                            f"No data received for {self._read_timeout} seconds"
+                        ) from err
+                else:
+                    chunk = await self._reader.read(4096)
+
+                if not chunk:
+                    raise LuxPowerConnectionError("Connection closed by inverter")
+
+                try:
+                    packets = self._decoder.feed(chunk)
+                except LuxPowerCommandError as err:
+                    self._fail_pending(err)
+                    continue
+
+                for packet in packets:
+                    await self._handle_packet(packet)
+        except asyncio.CancelledError:
+            if not self._closing:  # pragma: no cover
+                raise
+            return
+        except Exception as err:
+            disconnect_error = err
+            self._fail_pending(err)
+            await self._close_transport()
+
+        if not self._closing:
+            await _invoke_callback(self._on_disconnect, disconnect_error)
+
+    async def _handle_packet(self, packet: Packet) -> None:
+        if isinstance(packet, HeartbeatPacket):
+            if self._heartbeats and self._writer is not None:
+                self._writer.write(build_frame(packet))
+                await self._writer.drain()
+        elif isinstance(packet, TranslatedDataPacket):
+            if packet.device_function == DeviceFunction.READ_INPUT:
+                decoded = self._model.decode_input_packet(packet)
+                merged = self._accumulator.update(decoded)
+                if merged is not None:
+                    self._inputs = merged
+                    await _invoke_callback(self._on_input_data, merged)
+            elif packet.device_function in (
+                DeviceFunction.READ_HOLD,
+                DeviceFunction.WRITE_SINGLE,
+            ):
+                pairs = dict(packet.pairs())
+                self._holdings.update(pairs)
+                await _invoke_callback(self._on_holding_update, pairs)
+
+        if self._pending is not None:
+            expected_key, future = self._pending
+            if not future.done() and _reply_key(packet) == expected_key:
+                future.set_result(packet)
+
+    async def _send_and_wait(self, packet: Packet) -> Packet:
+        async with self._command_lock:
+            if not self.connected or self._writer is None:
+                raise LuxPowerConnectionError("Client is not connected")
+
+            loop = asyncio.get_running_loop()
+            future: asyncio.Future[Packet] = loop.create_future()
+            self._pending = (_reply_key(packet), future)
+            try:
+                self._writer.write(build_frame(packet))
+                await self._writer.drain()
+                try:
+                    return await asyncio.wait_for(future, timeout=self._command_timeout)
+                except TimeoutError as err:
+                    raise LuxPowerTimeoutError(
+                        f"Timed out waiting for reply to {type(packet).__name__}"
+                    ) from err
+            finally:
+                self._pending = None
+
+    async def read_input_bank(
+        self, register: int, count: int = 40
+    ) -> TranslatedDataPacket:
+        """Request a block of input registers and return the raw reply packet."""
+        packet = TranslatedDataPacket(
+            datalog=self._datalog,
+            device_function=DeviceFunction.READ_INPUT,
+            inverter=self._serial,
+            register=register,
+            values=struct.pack("<H", count),
+        )
+        reply = await self._send_and_wait(packet)
+        assert isinstance(reply, TranslatedDataPacket)
+        return reply
+
+    async def poll_inputs(self) -> InputData:
+        """Actively poll all input banks supported by the configured model."""
+        for start_reg, count in self._model.input_bank_ranges():
+            await self.read_input_bank(start_reg, count)
+        assert self._inputs is not None
+        return self._inputs
+
+    async def read_holding(
+        self, register: int | HoldRegister, count: int = 1
+    ) -> dict[int, int]:
+        """Read ``count`` holding registers starting at ``register``."""
+        packet = TranslatedDataPacket(
+            datalog=self._datalog,
+            device_function=DeviceFunction.READ_HOLD,
+            inverter=self._serial,
+            register=int(register),
+            values=struct.pack("<H", count),
+        )
+        reply = await self._send_and_wait(packet)
+        assert isinstance(reply, TranslatedDataPacket)
+        return dict(reply.pairs())
+
+    async def read_all_holdings(self) -> HoldingState:
+        """Read all holding register banks for the configured model."""
+        for start_reg, count in self._model.holding_bank_ranges():
+            await self.read_holding(start_reg, count)
+        return self._holdings
+
+    async def write_holding(self, register: int | HoldRegister, value: int) -> int:
+        """Write a single holding register and verify the echoed value."""
+        reg = int(register)
+        packet = TranslatedDataPacket(
+            datalog=self._datalog,
+            device_function=DeviceFunction.WRITE_SINGLE,
+            inverter=self._serial,
+            register=reg,
+            values=struct.pack("<H", value),
+        )
+        reply = await self._send_and_wait(packet)
+        assert isinstance(reply, TranslatedDataPacket)
+        echoed = reply.first_u16()
+        if echoed != value:
+            raise LuxPowerCommandError(
+                f"Failed to set holding register {reg}: got {echoed}, expected {value}"
+            )
+        return echoed
+
+    async def write_holding_multi(
+        self, register: int | HoldRegister, values: bytes
+    ) -> None:
+        """Write multiple consecutive holding registers via ``WRITE_MULTI``."""
+        packet = TranslatedDataPacket(
+            datalog=self._datalog,
+            device_function=DeviceFunction.WRITE_MULTI,
+            inverter=self._serial,
+            register=int(register),
+            values=values,
+        )
+        await self._send_and_wait(packet)
+
+    async def update_holding_bit(
+        self, register: int | HoldRegister, bit: int, enable: bool
+    ) -> int:
+        """Read-modify-write a single bit in a holding bitmask register."""
+        reg = int(register)
+        current_map = await self.read_holding(reg, 1)
+        current = current_map[reg]
+        new_value = (current | bit) if enable else (current & ~bit)
+        return await self.write_holding(reg, new_value)
+
+    async def set_ac_charge(self, enable: bool) -> int:
+        """Enable or disable AC Charge in holding register 21."""
+        return await self.update_holding_bit(
+            HoldRegister.FUNC_ENABLE_1, int(Register21Bit.AC_CHARGE_EN), enable
+        )
+
+    async def set_charge_priority(self, enable: bool) -> int:
+        """Enable or disable Charge Priority in holding register 21."""
+        return await self.update_holding_bit(
+            HoldRegister.FUNC_ENABLE_1, int(Register21Bit.CHARGE_PRIORITY_EN), enable
+        )
+
+    async def set_forced_discharge(self, enable: bool) -> int:
+        """Enable or disable Forced Discharge in holding register 21."""
+        return await self.update_holding_bit(
+            HoldRegister.FUNC_ENABLE_1, int(Register21Bit.FORCED_DISCHARGE_EN), enable
+        )
+
+    async def read_time_slot(self, slot_type: TimeSlotType, slot: int) -> TimeSlot:
+        """Read a schedule time slot (1..3) directly from the inverter."""
+        key = (slot_type, slot)
+        if key not in TIME_SLOT_REGISTERS:
+            raise ValueError(f"Invalid time slot {slot} for {slot_type}")
+        base_reg = TIME_SLOT_REGISTERS[key]
+        regs = await self.read_holding(base_reg, 2)
+        return TimeSlot.from_registers(regs[base_reg], regs[base_reg + 1])
+
+    async def set_time_slot(
+        self, slot_type: TimeSlotType, slot: int, time_slot: TimeSlot
+    ) -> TimeSlot:
+        """Write a schedule time slot (1..3) to its start/end holding registers."""
+        key = (slot_type, slot)
+        if key not in TIME_SLOT_REGISTERS:
+            raise ValueError(f"Invalid time slot {slot} for {slot_type}")
+        base_reg = TIME_SLOT_REGISTERS[key]
+        start_val, end_val = time_slot.to_registers()
+        await self.write_holding(base_reg, start_val)
+        await self.write_holding(base_reg + 1, end_val)
+        return time_slot
+
+    async def read_param(self, register: int) -> dict[int, int]:
+        """Read a datalogger parameter register."""
+        packet = ReadParamPacket(datalog=self._datalog, register=register)
+        reply = await self._send_and_wait(packet)
+        assert isinstance(reply, ReadParamPacket)
+        return dict(reply.pairs())
+
+    async def write_param(self, register: int, value: int) -> None:
+        """Write a datalogger parameter register and verify a zero reply code."""
+        packet = WriteParamPacket(
+            datalog=self._datalog,
+            register=register,
+            values=struct.pack("<H", value),
+        )
+        reply = await self._send_and_wait(packet)
+        assert isinstance(reply, WriteParamPacket)
+        if reply.first_u16() != 0:
+            raise LuxPowerCommandError(
+                f"Failed to set param register {register}: reply={reply.first_u16()}"
+            )
+
+    async def read_time(self) -> datetime:
+        """Read the inverter RTC clock from holding registers 12..14."""
+        regs = await self.read_holding(HoldRegister.TIME_YEAR_MONTH, 3)
+        raw = struct.pack(
+            "<HHH",
+            regs[HoldRegister.TIME_YEAR_MONTH],
+            regs[HoldRegister.TIME_DAY_HOUR],
+            regs[HoldRegister.TIME_MINUTE_SECOND],
+        )
+        return datetime(
+            year=2000 + raw[0],
+            month=raw[1],
+            day=raw[2],
+            hour=raw[3],
+            minute=raw[4],
+            second=raw[5],
+        )
+
+    async def sync_time(
+        self,
+        now: datetime | None = None,
+        *,
+        drift_threshold_seconds: int = 120,
+    ) -> bool:
+        """Synchronize inverter clock if drift exceeds ``drift_threshold_seconds``."""
+        target = (now if now is not None else datetime.now()).replace(tzinfo=None)
+        inverter_dt = await self.read_time()
+        if abs((inverter_dt - target).total_seconds()) <= drift_threshold_seconds:
+            return False
+
+        payload = bytes(
+            (
+                target.year - 2000,
+                target.month,
+                target.day,
+                target.hour,
+                target.minute,
+                target.second,
+            )
+        )
+        await self.write_holding_multi(HoldRegister.TIME_YEAR_MONTH, payload)
+        return True

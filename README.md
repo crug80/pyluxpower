@@ -1,0 +1,52 @@
+# pyluxpower
+
+Async Python library for local TCP communication with LuxPower inverters (zero external runtime dependencies).
+
+## Installation
+
+```bash
+pip install pyluxpower
+```
+
+## Quick Start
+
+```python
+import asyncio
+from pyluxpower import LXP6KHybridModel, LuxPowerClient
+
+
+async def main() -> None:
+    async with (
+        LuxPowerClient(
+            host="192.168.1.100",
+            datalog="2222222222",
+            serial="5555555555",
+            model=LXP6KHybridModel(),
+            heartbeats=True,  # Set True if disconnected from LuxPower cloud; False if cloud is active
+        ) as client
+    ):
+        data = await client.poll_inputs()
+        print(f"Status: {data.status_text}, SoC: {data.soc}%, PV: {data.p_pv}W")
+
+
+asyncio.run(main())
+```
+
+## Heartbeat Configuration (`heartbeats`)
+
+- **`heartbeats=True`**: Required when the inverter is **disconnected from the manufacturer's cloud**. Without heartbeat replies, the inverter stops streaming telemetry packets.
+- **`heartbeats=False`**: Use when the inverter **remains connected to the LuxPower cloud** so the cloud server handles heartbeats and duplicate commands are avoided.
+
+## Development
+
+```bash
+uv sync
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy src tests
+uv run pytest
+```
+
+## License
+
+MIT
