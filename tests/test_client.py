@@ -234,17 +234,17 @@ async def test_client_poll_and_commands_lxp6k() -> None:
             assert inputs.status == 0x04
             assert inputs.soc == 75
             assert client.inputs == inputs
-            assert len(received_inputs) == 1
+            assert received_inputs == []
 
-            # Second full poll emits exactly one additional callback (not 3)
+            # Active polling never emits spontaneous on_input_data callbacks
             await client.poll_inputs()
             await asyncio.sleep(0)
-            assert len(received_inputs) == 2
+            assert received_inputs == []
 
             holdings = await client.read_all_holdings()
             assert client.holdings is holdings
             assert holdings.get(21) == 0
-            assert len(holding_updates) >= 6
+            assert holding_updates == []
 
             # Bitmask commands
             val = await client.set_ac_charge(True)
@@ -301,6 +301,8 @@ async def test_client_poll_and_commands_lxp6k() -> None:
             assert await client.sync_time(datetime(2026, 12, 18, 10, 31, 0)) is False
             assert await client.sync_time(datetime(2026, 12, 18, 11, 0, 0)) is True
             assert await client.read_time() == datetime(2026, 12, 18, 11, 0, 0)
+            await asyncio.sleep(0)
+            assert holding_updates == []
 
         assert client.connected is False
 
@@ -327,6 +329,7 @@ async def test_client_default_model_and_generic_poll() -> None:
 
 async def test_client_heartbeats_push_and_hold() -> None:
     pushed: list[InputData] = []
+    pushed_holdings: list[dict[int, int]] = []
     hb_echoed = asyncio.Event()
 
     async def server_flow(
@@ -366,12 +369,17 @@ async def test_client_heartbeats_push_and_hold() -> None:
             port=srv.port,
             heartbeats=True,
             on_input_data=pushed.append,
+            on_holding_update=pushed_holdings.append,
         ) as client,
     ):
         await asyncio.wait_for(hb_echoed.wait(), timeout=2.0)
         assert len(pushed) == 1
         assert client.holdings.get(50) == 1
+        assert pushed_holdings == [{50: 1}]
         assert await client.read_holding(51) == {51: 2}
+        await asyncio.sleep(0)
+        assert client.holdings.get(51) == 2
+        assert pushed_holdings == [{50: 1}]
 
     # With heartbeats=False, client must NOT echo heartbeat back
     echoed_unexpectedly = False
@@ -587,8 +595,42 @@ async def test_client_async_callbacks_decoupled_and_isolated() -> None:
     holding_from_cb: dict[int, int] = {}
     should_fail = True
 
-    async with FakeInverterServer() as srv:
-        srv.holdings[21] = 0x0081
+    def _spontaneous_input(soc: int) -> bytes:
+        buf = bytearray(254)
+        struct.pack_into("<B", buf, 10, soc)
+        return make_inverter_td_reply(DeviceFunction.READ_INPUT, 0, bytes(buf))
+
+    async def server_with_spontaneous(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        # Push two spontaneous input packets and one spontaneous holding packet
+        writer.write(_spontaneous_input(70))
+        writer.write(_spontaneous_input(75))
+        writer.write(
+            make_inverter_td_reply(
+                DeviceFunction.READ_HOLD, 99, struct.pack("<H", 0x1234)
+            )
+        )
+        await writer.drain()
+
+        decoder = PacketDecoder()
+        while chunk := await reader.read(4096):
+            for pkt in decoder.feed(chunk):
+                if (
+                    isinstance(pkt, TranslatedDataPacket)
+                    and pkt.device_function == DeviceFunction.READ_HOLD
+                ):
+                    writer.write(
+                        make_inverter_td_reply(
+                            DeviceFunction.READ_HOLD,
+                            pkt.register,
+                            struct.pack("<H", 0x0081),
+                        )
+                    )
+                    await writer.drain()
+        writer.close()
+
+    async with FakeInverterServer(server_with_spontaneous) as srv:
 
         async def on_input(data: InputData) -> None:
             nonlocal should_fail
@@ -613,17 +655,12 @@ async def test_client_async_callbacks_decoupled_and_isolated() -> None:
             on_input_data=on_input,
             on_holding_update=on_holding,
         ) as client:
-            # First poll triggers RuntimeError in callback; connection must stay alive
-            await client.poll_inputs()
-            assert client.connected is True
-
-            # Second poll triggers async callback calling read_holding(21)
-            await client.poll_inputs()
             await asyncio.wait_for(callback_done.wait(), timeout=2.0)
+            await asyncio.sleep(0)
 
             assert client.connected is True
             assert holding_from_cb == {21: 0x0081}
-            assert order == ["input_error", "input_ok:75", "holding:[21]"]
+            assert order == ["input_error", "input_ok:75", "holding:[99]"]
 
 
 async def test_client_reply_correlation_and_identity_filtering() -> None:
@@ -713,6 +750,9 @@ async def test_client_reply_correlation_and_identity_filtering() -> None:
         assert client.holdings.get(68) == 10
         assert client.holdings.get(69) == 20
         assert client.holdings.get(99) == 777
+        # Active reply {68: 10, 69: 20} is not pushed; unmatched frames are
+        await asyncio.sleep(0)
+        assert holding_updates == [{99: 777}, {68: 111}]
         # Foreign device values (888, 999) were never cached or emitted
         assert all(
             999 not in u.values() and 888 not in u.values() for u in holding_updates
@@ -751,14 +791,14 @@ async def test_client_write_holding_multi_ack_and_cache() -> None:
             await client.sync_time(datetime(2026, 12, 18, 11, 0, 0))
         assert client.holdings.get(HoldRegister.TIME_DAY_HOUR) == original_reg13
 
-        # Successful write_holding_multi updates holdings cache and notifies callback
+        # Successful write_holding_multi updates holdings cache without push callback
         srv.write_multi_count_override = None
         holding_updates.clear()
         await client.write_holding_multi(100, struct.pack("<HH", 333, 444))
         await asyncio.sleep(0)
         assert client.holdings.get(100) == 333
         assert client.holdings.get(101) == 444
-        assert {100: 333, 101: 444} in holding_updates
+        assert holding_updates == []
 
         # Partial READ_INPUT keeps connection alive and returns the raw packet
         partial = await client.read_input_bank(5, 1)
@@ -895,9 +935,28 @@ async def test_client_poll_isolated_from_spontaneous_read_input_all() -> None:
             )
 
         await asyncio.sleep(0)
-        assert callbacks == [
-            (0, 0.0, 0.0),
-            (1, 1.0, 1.0),
-            (2, 2.0, 2.0),
-            (3, 3.0, 3.0),
-        ]
+        assert callbacks == [(0, 0.0, 0.0)]
+
+
+async def test_client_connect_resets_session_cache() -> None:
+    """Reconnecting clears cached inputs and holdings from the previous session."""
+    async with FakeInverterServer() as srv:
+        client = LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            model="lxp_6k_hybrid",
+            read_timeout=0,
+        )
+        await client.connect()
+        await client.poll_inputs()
+        await client.read_all_holdings()
+        assert client.inputs is not None
+        assert client.holdings.get(21) == 0
+
+        await client.disconnect()
+        await client.connect()
+        assert client.inputs is None
+        assert client.holdings.registers == {}
+        await client.disconnect()

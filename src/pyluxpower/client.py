@@ -185,6 +185,8 @@ class LuxPowerClient:
             self._closing = False
             self._decoder.clear()
             self._accumulator.reset()
+            self._inputs = None
+            self._holdings = HoldingState()
             timeout = self._connect_timeout if self._connect_timeout > 0 else None
             try:
                 reader, writer = await asyncio.wait_for(
@@ -369,7 +371,8 @@ class LuxPowerClient:
             ):
                 pairs = dict(packet.pairs())
                 self._holdings.update(pairs)
-                self._enqueue_callback(self._on_holding_update, pairs)
+                if pending_future is None:
+                    self._enqueue_callback(self._on_holding_update, pairs)
 
         if pending_future is not None:
             pending_future.set_result(packet)
@@ -424,7 +427,6 @@ class LuxPowerClient:
             snapshot = accumulator.update(decoded)
         assert snapshot is not None
         self._inputs = snapshot
-        self._enqueue_callback(self._on_input_data, snapshot)
         return snapshot
 
     async def _read_holding_unlocked(
@@ -501,7 +503,6 @@ class LuxPowerClient:
             )
         pairs = dict(packet.pairs())
         self._holdings.update(pairs)
-        self._enqueue_callback(self._on_holding_update, pairs)
 
     async def write_holding_multi(
         self, register: int | HoldRegister, values: bytes
