@@ -37,6 +37,10 @@ asyncio.run(main())
 - **`heartbeats=True`**: Required when the inverter is **disconnected from the manufacturer's cloud**. Without heartbeat replies, the inverter stops streaming telemetry packets.
 - **`heartbeats=False`**: Use when the inverter **remains connected to the LuxPower cloud** so the cloud server handles heartbeats and duplicate commands are avoided.
 
+## Connection Lifecycle & Reconnection
+
+`LuxPowerClient` does **not** run an internal auto-reconnect loop: reconnection strategy and backoff are intentionally left to the caller (for example, via the `on_disconnect` callback or a Home Assistant `DataUpdateCoordinator`). Timeouts are configurable via `connect_timeout` (default `10.0s`), `command_timeout` (default `10.0s`), and `read_timeout` (default `900.0s`, set `0` to disable).
+
 ## Development
 
 ```bash

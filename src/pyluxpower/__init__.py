@@ -4,6 +4,7 @@ from pyluxpower.client import LuxPowerClient
 from pyluxpower.const import (
     BANK_REGISTER_COUNT,
     DEFAULT_COMMAND_TIMEOUT,
+    DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_CURRENT_SCALE,
     DEFAULT_PORT,
     DEFAULT_READ_TIMEOUT,
@@ -75,6 +76,7 @@ from pyluxpower.registers import (
 __all__ = [
     "BANK_REGISTER_COUNT",
     "DEFAULT_COMMAND_TIMEOUT",
+    "DEFAULT_CONNECT_TIMEOUT",
     "DEFAULT_CURRENT_SCALE",
     "DEFAULT_PORT",
     "DEFAULT_READ_TIMEOUT",
