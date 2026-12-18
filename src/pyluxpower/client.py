@@ -10,10 +10,16 @@ import struct
 from typing import Any
 
 from pyluxpower.const import (
+    BANK_REGISTER_COUNT,
     DEFAULT_COMMAND_TIMEOUT,
     DEFAULT_PORT,
     DEFAULT_READ_TIMEOUT,
+    DEFAULT_TIME_DRIFT_SECONDS,
+    READ_CHUNK_SIZE,
+    TIME_REGISTER_COUNT,
+    TIME_SLOT_REGISTER_COUNT,
     TIME_SLOT_REGISTERS,
+    TIME_YEAR_EPOCH,
     DeviceFunction,
     HoldRegister,
     Register21Bit,
@@ -207,14 +213,15 @@ class LuxPowerClient:
                 if self._read_timeout > 0:
                     try:
                         chunk = await asyncio.wait_for(
-                            self._reader.read(4096), timeout=self._read_timeout
+                            self._reader.read(READ_CHUNK_SIZE),
+                            timeout=self._read_timeout,
                         )
                     except TimeoutError as err:
                         raise LuxPowerTimeoutError(
                             f"No data received for {self._read_timeout} seconds"
                         ) from err
                 else:
-                    chunk = await self._reader.read(4096)
+                    chunk = await self._reader.read(READ_CHUNK_SIZE)
 
                 if not chunk:
                     raise LuxPowerConnectionError("Connection closed by inverter")
@@ -285,7 +292,7 @@ class LuxPowerClient:
                 self._pending = None
 
     async def read_input_bank(
-        self, register: int, count: int = 40
+        self, register: int, count: int = BANK_REGISTER_COUNT
     ) -> TranslatedDataPacket:
         """Request a block of input registers and return the raw reply packet."""
         packet = TranslatedDataPacket(
@@ -393,7 +400,7 @@ class LuxPowerClient:
         if key not in TIME_SLOT_REGISTERS:
             raise ValueError(f"Invalid time slot {slot} for {slot_type}")
         base_reg = TIME_SLOT_REGISTERS[key]
-        regs = await self.read_holding(base_reg, 2)
+        regs = await self.read_holding(base_reg, TIME_SLOT_REGISTER_COUNT)
         return TimeSlot.from_registers(regs[base_reg], regs[base_reg + 1])
 
     async def set_time_slot(
@@ -432,7 +439,9 @@ class LuxPowerClient:
 
     async def read_time(self) -> datetime:
         """Read the inverter RTC clock from holding registers 12..14."""
-        regs = await self.read_holding(HoldRegister.TIME_YEAR_MONTH, 3)
+        regs = await self.read_holding(
+            HoldRegister.TIME_YEAR_MONTH, TIME_REGISTER_COUNT
+        )
         raw = struct.pack(
             "<HHH",
             regs[HoldRegister.TIME_YEAR_MONTH],
@@ -440,7 +449,7 @@ class LuxPowerClient:
             regs[HoldRegister.TIME_MINUTE_SECOND],
         )
         return datetime(
-            year=2000 + raw[0],
+            year=TIME_YEAR_EPOCH + raw[0],
             month=raw[1],
             day=raw[2],
             hour=raw[3],
@@ -452,7 +461,7 @@ class LuxPowerClient:
         self,
         now: datetime | None = None,
         *,
-        drift_threshold_seconds: int = 120,
+        drift_threshold_seconds: int = DEFAULT_TIME_DRIFT_SECONDS,
     ) -> bool:
         """Synchronize inverter clock if drift exceeds ``drift_threshold_seconds``."""
         target = (now if now is not None else datetime.now()).replace(tzinfo=None)
@@ -462,7 +471,7 @@ class LuxPowerClient:
 
         payload = bytes(
             (
-                target.year - 2000,
+                target.year - TIME_YEAR_EPOCH,
                 target.month,
                 target.day,
                 target.hour,

@@ -462,11 +462,22 @@ def test_decode_real_bank_fixtures() -> None:
     assert b2.runtime == 82628180
 
     b3 = InputBank3.from_bytes(pkt3.values)
-    assert b3.max_chg_curr == 66.0
-    assert b3.max_dischg_curr == 66.0
+    assert b3.max_chg_curr == 660.0
+    assert b3.max_dischg_curr == 660.0
     assert b3.charge_volt_ref == 53.5
     assert b3.dischg_cut_volt == 40.0
     assert b3.vbat_inv == 52.7
+
+    b3_legacy = InputBank3.from_bytes(pkt3.values, current_scale=100.0)
+    assert b3_legacy.max_chg_curr == 66.0
+    assert b3_legacy.max_dischg_curr == 66.0
+
+    # Raw 1500 -> 150.0 A verified against LXP 6K Hybrid BMS screenshot
+    raw_150a = bytearray(80)
+    struct.pack_into("<HH", raw_150a, 2, 1500, 1500)
+    b3_150a = InputBank3.from_bytes(bytes(raw_150a))
+    assert b3_150a.max_chg_curr == 150.0
+    assert b3_150a.max_dischg_curr == 150.0
 
 
 def test_parse_input_all_254_bytes() -> None:
@@ -489,7 +500,7 @@ def test_parse_input_all_254_bytes() -> None:
     assert data.active_faults == []
     assert data.active_warnings == []
     assert data.e_pv_all == 4215.8
-    assert data.max_chg_curr == 66.0
+    assert data.max_chg_curr == 660.0
     assert data.v_gen == 230.0
     assert data.f_gen == 50.0
     assert data.p_gen == 1200

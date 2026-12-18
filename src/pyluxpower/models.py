@@ -2,7 +2,18 @@
 
 from dataclasses import dataclass
 
-from pyluxpower.const import DeviceFunction
+from pyluxpower.const import (
+    BANK_BYTE_LEN,
+    BANK_REGISTER_COUNT,
+    DEFAULT_CURRENT_SCALE,
+    HOLDING_BANK_STARTS,
+    INPUT_ALL_MIN_BYTES,
+    INPUT_BANK_1_START,
+    INPUT_BANK_2_START,
+    INPUT_BANK_3_START,
+    INPUT_BANK_4_START,
+    DeviceFunction,
+)
 from pyluxpower.exceptions import LuxPowerProtocolError
 from pyluxpower.packets import TranslatedDataPacket
 from pyluxpower.registers import (
@@ -15,10 +26,10 @@ from pyluxpower.registers import (
 )
 
 _INPUT_BANK_RANGES: dict[int, tuple[int, int]] = {
-    1: (0, 40),
-    2: (40, 40),
-    3: (80, 40),
-    4: (120, 40),
+    1: (INPUT_BANK_1_START, BANK_REGISTER_COUNT),
+    2: (INPUT_BANK_2_START, BANK_REGISTER_COUNT),
+    3: (INPUT_BANK_3_START, BANK_REGISTER_COUNT),
+    4: (INPUT_BANK_4_START, BANK_REGISTER_COUNT),
 }
 
 
@@ -34,7 +45,7 @@ class InverterCapabilities:
     max_power_w: int | None
     input_banks: tuple[int, ...]
     holding_banks: tuple[int, ...]
-    current_scale: float = 100.0
+    current_scale: float = DEFAULT_CURRENT_SCALE
 
 
 class BaseInverterModel:
@@ -50,7 +61,10 @@ class BaseInverterModel:
 
     def holding_bank_ranges(self) -> list[tuple[int, int]]:
         """Return ``(start_register, count)`` tuples for holding register banks."""
-        return [(start_reg, 40) for start_reg in self.capabilities.holding_banks]
+        return [
+            (start_reg, BANK_REGISTER_COUNT)
+            for start_reg in self.capabilities.holding_banks
+        ]
 
     def decode_input_packet(
         self, packet: TranslatedDataPacket
@@ -63,15 +77,15 @@ class BaseInverterModel:
 
         scale = self.capabilities.current_scale
         length = len(packet.values)
-        if packet.register == 0 and length >= 240:
+        if packet.register == INPUT_BANK_1_START and length >= INPUT_ALL_MIN_BYTES:
             return parse_input_all(packet.values, current_scale=scale)
-        if packet.register == 0 and length == 80:
+        if packet.register == INPUT_BANK_1_START and length == BANK_BYTE_LEN:
             return InputBank1.from_bytes(packet.values)
-        if packet.register == 40 and length == 80:
+        if packet.register == INPUT_BANK_2_START and length == BANK_BYTE_LEN:
             return InputBank2.from_bytes(packet.values)
-        if packet.register == 80 and length == 80:
+        if packet.register == INPUT_BANK_3_START and length == BANK_BYTE_LEN:
             return InputBank3.from_bytes(packet.values, current_scale=scale)
-        if packet.register == 120 and length == 80:
+        if packet.register == INPUT_BANK_4_START and length == BANK_BYTE_LEN:
             return InputBank4.from_bytes(packet.values)
 
         raise LuxPowerProtocolError(
@@ -92,8 +106,8 @@ class LXP6KHybridModel(BaseInverterModel):
         has_generator=False,
         max_power_w=6000,
         input_banks=(1, 2, 3),
-        holding_banks=(0, 40, 80, 120, 160, 200),
-        current_scale=100.0,
+        holding_banks=HOLDING_BANK_STARTS,
+        current_scale=DEFAULT_CURRENT_SCALE,
     )
 
 
@@ -110,8 +124,8 @@ class GenericLXPModel(BaseInverterModel):
         has_generator=True,
         max_power_w=None,
         input_banks=(1, 2, 3, 4),
-        holding_banks=(0, 40, 80, 120, 160, 200),
-        current_scale=100.0,
+        holding_banks=HOLDING_BANK_STARTS,
+        current_scale=DEFAULT_CURRENT_SCALE,
     )
 
 
