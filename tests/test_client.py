@@ -127,6 +127,7 @@ class FakeInverterServer:
         }
         self.params: dict[int, int] = {0: 300}
         self.echo_override: dict[int, int] = {}
+        self.write_multi_count_override: int | None = None
         self.write_param_reply_value: int = 0
 
     async def __aenter__(self) -> "FakeInverterServer":
@@ -195,9 +196,12 @@ class FakeInverterServer:
                 DeviceFunction.WRITE_SINGLE, pkt.register, struct.pack("<H", echo)
             )
         # WRITE_MULTI
-        for reg, val in pkt.pairs():
-            self.holdings[reg] = val
-        reg_count = struct.pack("<H", len(pkt.values) // 2)
+        if self.write_multi_count_override is not None:
+            reg_count = struct.pack("<H", self.write_multi_count_override)
+        else:
+            for reg, val in pkt.pairs():
+                self.holdings[reg] = val
+            reg_count = struct.pack("<H", len(pkt.values) // 2)
         return make_inverter_td_reply(
             DeviceFunction.WRITE_MULTI, pkt.register, reg_count
         )
@@ -714,3 +718,42 @@ async def test_client_reply_correlation_and_identity_filtering() -> None:
 
         bank1_reply = await client.read_input_bank(0, 40)
         assert len(bank1_reply.values) == 80
+
+
+async def test_client_write_holding_multi_ack_and_cache() -> None:
+    """write_holding_multi validates register count and updates holdings cache."""
+    holding_updates: list[dict[int, int]] = []
+
+    async with (
+        FakeInverterServer() as srv,
+        LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            read_timeout=0,
+            on_holding_update=holding_updates.append,
+        ) as client,
+    ):
+        # Empty or odd-length payload raises ValueError
+        with pytest.raises(ValueError, match="non-empty even number of bytes"):
+            await client.write_holding_multi(100, b"")
+        with pytest.raises(ValueError, match="non-empty even number of bytes"):
+            await client.write_holding_multi(100, b"\x01\x02\x03")
+
+        # Partial/mismatched ack raises LuxPowerCommandError and keeps cache untouched
+        await client.read_time()
+        original_reg13 = client.holdings.get(HoldRegister.TIME_DAY_HOUR)
+        srv.write_multi_count_override = 1
+        with pytest.raises(LuxPowerCommandError, match="inverter confirmed 1"):
+            await client.sync_time(datetime(2026, 12, 18, 11, 0, 0))
+        assert client.holdings.get(HoldRegister.TIME_DAY_HOUR) == original_reg13
+
+        # Successful write_holding_multi updates holdings cache and notifies callback
+        srv.write_multi_count_override = None
+        holding_updates.clear()
+        await client.write_holding_multi(100, struct.pack("<HH", 333, 444))
+        await asyncio.sleep(0)
+        assert client.holdings.get(100) == 333
+        assert client.holdings.get(101) == 444
+        assert {100: 333, 101: 444} in holding_updates
