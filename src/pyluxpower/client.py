@@ -23,6 +23,7 @@ from pyluxpower.const import (
     DeviceFunction,
     HoldRegister,
     Register21Bit,
+    Register110Bit,
     TimeSlotType,
 )
 from pyluxpower.exceptions import (
@@ -392,6 +393,24 @@ class LuxPowerClient:
         """Enable or disable Forced Discharge in holding register 21."""
         return await self.update_holding_bit(
             HoldRegister.FUNC_ENABLE_1, int(Register21Bit.FORCED_DISCHARGE_EN), enable
+        )
+
+    async def set_eps(self, enable: bool) -> int:
+        """Enable or disable EPS (off-network) in holding register 21."""
+        return await self.update_holding_bit(
+            HoldRegister.FUNC_ENABLE_1, int(Register21Bit.EPS_EN), enable
+        )
+
+    async def set_feed_in_grid(self, enable: bool) -> int:
+        """Enable or disable Feed-in Grid in holding register 21."""
+        return await self.update_holding_bit(
+            HoldRegister.FUNC_ENABLE_1, int(Register21Bit.FEED_IN_GRID_EN), enable
+        )
+
+    async def set_fast_zero_export(self, enable: bool) -> int:
+        """Enable or disable Fast Zero Export in holding register 110."""
+        return await self.update_holding_bit(
+            HoldRegister.FUNC_ENABLE_2, int(Register110Bit.UB_RUN_WITHOUT_GRID), enable
         )
 
     async def read_time_slot(self, slot_type: TimeSlotType, slot: int) -> TimeSlot:

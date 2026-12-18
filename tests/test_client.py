@@ -245,6 +245,16 @@ async def test_client_poll_and_commands_lxp6k() -> None:
             assert val == ((1 << 7) | (1 << 10) | (1 << 11))
             val = await client.set_ac_charge(False)
             assert val == ((1 << 10) | (1 << 11))
+            val = await client.set_eps(True)
+            assert val == ((1 << 10) | (1 << 11) | (1 << 0))
+            val = await client.set_feed_in_grid(True)
+            assert val == ((1 << 10) | (1 << 11) | (1 << 0) | (1 << 15))
+            val = await client.set_eps(False)
+            assert val == ((1 << 10) | (1 << 11) | (1 << 15))
+            val = await client.set_feed_in_grid(False)
+            assert val == ((1 << 10) | (1 << 11))
+            assert await client.set_fast_zero_export(True) == (1 << 1)
+            assert await client.set_fast_zero_export(False) == 0
 
             # Time slots
             slot = await client.read_time_slot(TimeSlotType.AC_CHARGE, 1)

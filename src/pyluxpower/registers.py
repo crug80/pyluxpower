@@ -753,6 +753,11 @@ class Register110Flags:
     ub_run_without_grid: bool
     ub_micro_grid_en: bool
 
+    @property
+    def fast_zero_export_en(self) -> bool:
+        """Return whether Fast Zero Export (register 110 bit 1) is enabled."""
+        return self.ub_run_without_grid
+
     @classmethod
     def from_u16(cls, value: int) -> "Register110Flags":
         """Decode bitmask flags from raw holding register 110 value."""
