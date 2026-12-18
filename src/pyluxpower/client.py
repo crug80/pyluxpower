@@ -162,6 +162,7 @@ class LuxPowerClient:
 
         self._closing = False
         self._decoder.clear()
+        self._accumulator.reset()
         try:
             reader, writer = await asyncio.open_connection(self._host, self._port)
         except OSError as err:

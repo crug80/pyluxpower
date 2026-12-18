@@ -578,7 +578,49 @@ def test_input_accumulator_3_and_4_banks() -> None:
     merged = acc3.update(b3)
     assert isinstance(merged, InputData)
     assert merged.v_gen is None
+
+    # Second cycle with distinct values must not emit partial/mixed snapshots
+    raw_b1_c2 = bytearray(80)
+    struct.pack_into("<H", raw_b1_c2, 0, 0x05)
+    struct.pack_into("<B", raw_b1_c2, 10, 42)
+    b1_c2 = InputBank1.from_bytes(bytes(raw_b1_c2))
+
+    raw_b2_c2 = bytearray(80)
+    struct.pack_into("<I", raw_b2_c2, 0, 999)
+    b2_c2 = InputBank2.from_bytes(bytes(raw_b2_c2))
+
+    raw_b3_c2 = bytearray(80)
+    struct.pack_into("<H", raw_b3_c2, 2, 500)
+    b3_c2 = InputBank3.from_bytes(bytes(raw_b3_c2))
+
+    assert acc3.update(b1_c2) is None
+    assert acc3.update(b2_c2) is None
+    merged_c2 = acc3.update(b3_c2)
+    assert merged_c2 is not None
+    assert merged_c2.status == 0x05
+    assert merged_c2.soc == 42
+    assert merged_c2.e_pv_all_1 == 99.9
+    assert merged_c2.max_chg_curr == 50.0
+    assert merged_c2.v_gen is None
+
+    # Optional bank 4 in one cycle must not leak into the next cycle
+    assert acc3.update(b4) is None
+    assert acc3.update(b1) is None
+    assert acc3.update(b2) is None
+    merged_with_opt4 = acc3.update(b3)
+    assert merged_with_opt4 is not None
+    assert merged_with_opt4.v_gen == 0.0
+    assert acc3.update(b1_c2) is None
+    assert acc3.update(b2_c2) is None
+    merged_next = acc3.update(b3_c2)
+    assert merged_next is not None
+    assert merged_next.v_gen is None
+
+    # ReadInputAll (InputData) clears any pending partial banks
+    assert acc3.update(b1) is None
     assert acc3.update(merged) == merged
+    assert acc3.update(b2_c2) is None
+    assert acc3.update(b3_c2) is None
 
     acc4 = InputAccumulator(required_banks=(1, 2, 3, 4))
     assert acc4.update(b1) is None
@@ -587,6 +629,10 @@ def test_input_accumulator_3_and_4_banks() -> None:
     merged4 = acc4.update(b4)
     assert merged4 is not None
     assert merged4.v_gen == 0.0
+    assert acc4.update(b1_c2) is None
+    assert acc4.update(b2_c2) is None
+    assert acc4.update(b3_c2) is None
+    assert acc4.update(b4) is not None
 
 
 def test_status_fault_warning_decoders() -> None:
