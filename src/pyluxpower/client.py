@@ -13,6 +13,7 @@ from typing import Any
 from pyluxpower.const import (
     BANK_REGISTER_COUNT,
     DEFAULT_COMMAND_TIMEOUT,
+    DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_PORT,
     DEFAULT_READ_TIMEOUT,
     DEFAULT_TIME_DRIFT_SECONDS,
@@ -49,6 +50,11 @@ from pyluxpower.registers import HoldingState, InputAccumulator, InputData, Time
 type _Callback[T] = Callable[[T], Any]
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _validate_u16(value: int, name: str) -> None:
+    if not 0 <= value <= 0xFFFF:
+        raise ValueError(f"{name} must be in 0..65535, got {value}")
 
 
 async def _invoke_callback[T](callback: _Callback[T], arg: T) -> None:
@@ -91,6 +97,7 @@ class LuxPowerClient:
         port: int = DEFAULT_PORT,
         model: BaseInverterModel | str | None = None,
         heartbeats: bool = False,
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         command_timeout: float = DEFAULT_COMMAND_TIMEOUT,
         read_timeout: float = DEFAULT_READ_TIMEOUT,
         on_input_data: _Callback[InputData] | None = None,
@@ -112,6 +119,7 @@ class LuxPowerClient:
             self._model = model
 
         self._heartbeats = heartbeats
+        self._connect_timeout = connect_timeout
         self._command_timeout = command_timeout
         self._read_timeout = read_timeout
         self._on_input_data = on_input_data
@@ -131,6 +139,7 @@ class LuxPowerClient:
         )
         self._inputs: InputData | None = None
         self._holdings = HoldingState()
+        self._lifecycle_lock = asyncio.Lock()
         self._command_lock = asyncio.Lock()
         self._pending: tuple[Packet, asyncio.Future[Packet]] | None = None
         self._closing = False
@@ -169,55 +178,78 @@ class LuxPowerClient:
 
     async def connect(self) -> None:
         """Open TCP connection to the inverter datalogger and start reader loop."""
-        if self.connected:
-            return
+        async with self._lifecycle_lock:
+            if self.connected:
+                return
 
-        self._closing = False
-        self._decoder.clear()
-        self._accumulator.reset()
-        try:
-            reader, writer = await asyncio.open_connection(self._host, self._port)
-        except OSError as err:
-            raise LuxPowerConnectionError(
-                f"Failed to connect to {self._host}:{self._port}: {err}"
-            ) from err
+            self._closing = False
+            self._decoder.clear()
+            self._accumulator.reset()
+            timeout = self._connect_timeout if self._connect_timeout > 0 else None
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(self._host, self._port),
+                    timeout=timeout,
+                )
+            except TimeoutError as err:
+                raise LuxPowerTimeoutError(
+                    f"Timed out connecting to {self._host}:{self._port} "
+                    f"after {self._connect_timeout}s"
+                ) from err
+            except OSError as err:
+                raise LuxPowerConnectionError(
+                    f"Failed to connect to {self._host}:{self._port}: {err}"
+                ) from err
 
-        sock = writer.get_extra_info("socket")
-        if sock is not None:
-            with suppress(OSError):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                with suppress(OSError):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
-        self._reader = reader
-        self._writer = writer
-        self._callback_queue = asyncio.Queue()
-        self._callback_task = asyncio.create_task(
-            self._callback_loop(self._callback_queue)
-        )
-        self._reader_task = asyncio.create_task(self._reader_loop())
+            self._reader = reader
+            self._writer = writer
+            self._callback_queue = asyncio.Queue()
+            self._callback_task = asyncio.create_task(
+                self._callback_loop(self._callback_queue)
+            )
+            self._reader_task = asyncio.create_task(self._reader_loop())
+            _LOGGER.debug(
+                "Connected to LuxPower datalogger %s at %s:%s",
+                self._datalog,
+                self._host,
+                self._port,
+            )
 
     async def disconnect(self) -> None:
         """Close the TCP connection and stop background reader tasks."""
-        self._closing = True
-        task = self._reader_task
-        self._reader_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+        async with self._lifecycle_lock:
+            self._closing = True
+            task = self._reader_task
+            self._reader_task = None
+            if task is not None and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
 
-        cb_task = self._callback_task
-        self._callback_task = None
-        if (
-            cb_task is not None
-            and not cb_task.done()
-            and cb_task is not asyncio.current_task()
-        ):
-            cb_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await cb_task
+            cb_task = self._callback_task
+            self._callback_task = None
+            if (
+                cb_task is not None
+                and not cb_task.done()
+                and cb_task is not asyncio.current_task()
+            ):
+                cb_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cb_task
 
-        await self._close_transport()
-        self._fail_pending(LuxPowerConnectionError("Disconnected"))
+            await self._close_transport()
+            self._fail_pending(LuxPowerConnectionError("Disconnected"))
+            _LOGGER.debug(
+                "Disconnected from LuxPower datalogger %s at %s:%s",
+                self._datalog,
+                self._host,
+                self._port,
+            )
 
     def _enqueue_callback[T](self, callback: _Callback[T] | None, arg: T) -> None:
         if callback is not None:
@@ -410,6 +442,8 @@ class LuxPowerClient:
         return self._holdings
 
     async def _write_holding_unlocked(self, register: int, value: int) -> int:
+        _validate_u16(register, "register")
+        _validate_u16(value, "value")
         packet = TranslatedDataPacket(
             datalog=self._datalog,
             device_function=DeviceFunction.WRITE_SINGLE,
@@ -433,6 +467,7 @@ class LuxPowerClient:
             return await self._write_holding_unlocked(int(register), value)
 
     async def _write_holding_multi_unlocked(self, register: int, values: bytes) -> None:
+        _validate_u16(register, "register")
         if not values or len(values) % 2 != 0:
             raise ValueError("values must be a non-empty even number of bytes")
         expected_count = len(values) // 2
@@ -541,6 +576,8 @@ class LuxPowerClient:
 
     async def write_param(self, register: int, value: int) -> None:
         """Write a datalogger parameter register and verify a zero reply code."""
+        _validate_u16(register, "register")
+        _validate_u16(value, "value")
         packet = WriteParamPacket(
             datalog=self._datalog,
             register=register,

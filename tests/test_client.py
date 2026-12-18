@@ -764,3 +764,56 @@ async def test_client_write_holding_multi_ack_and_cache() -> None:
         assert len(partial.values) == 2
         assert client.connected is True
         assert client.inputs is None
+
+
+async def test_client_connect_timeout_concurrent_connect_and_write_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify connect timeout, serialized concurrent connect, and uint16 validation."""
+
+    # 1. Connect timeout raises LuxPowerTimeoutError
+    async def hanging_open_connection(*_args: object, **_kwargs: object) -> object:
+        await asyncio.sleep(1.0)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    monkeypatch.setattr(asyncio, "open_connection", hanging_open_connection)
+    slow_client = LuxPowerClient(
+        "127.0.0.1", DATALOG, SERIAL, port=8000, connect_timeout=0.02
+    )
+    with pytest.raises(LuxPowerTimeoutError, match="Timed out connecting"):
+        await slow_client.connect()
+
+    monkeypatch.undo()
+
+    # 2. Concurrent connect() calls open only one TCP connection
+    connections = 0
+
+    async def counting_handler(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal connections
+        connections += 1
+        while await reader.read(4096):
+            pass
+        writer.close()
+
+    async with FakeInverterServer(counting_handler) as srv:
+        client = LuxPowerClient(
+            "127.0.0.1", DATALOG, SERIAL, port=srv.port, read_timeout=0
+        )
+        await asyncio.gather(client.connect(), client.connect())
+        await asyncio.sleep(0.05)
+        assert client.connected is True
+        assert connections == 1
+
+        # 3. Out-of-range uint16 register/value raises ValueError
+        with pytest.raises(ValueError, match=r"register must be in 0\.\.65535"):
+            await client.write_holding(-1, 1)
+        with pytest.raises(ValueError, match=r"value must be in 0\.\.65535"):
+            await client.write_holding(21, 0x10000)
+        with pytest.raises(ValueError, match=r"register must be in 0\.\.65535"):
+            await client.write_holding_multi(0x10000, b"\x00\x01")
+        with pytest.raises(ValueError, match=r"value must be in 0\.\.65535"):
+            await client.write_param(0, -5)
+
+        await client.disconnect()
