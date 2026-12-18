@@ -618,3 +618,99 @@ async def test_client_async_callbacks_decoupled_and_isolated() -> None:
             assert client.connected is True
             assert holding_from_cb == {21: 0x0081}
             assert order == ["input_error", "input_ok:75", "holding:[21]"]
+
+
+async def test_client_reply_correlation_and_identity_filtering() -> None:
+    """Ignore packets for other devices and match expected reply payload sizes."""
+    holding_updates: list[dict[int, int]] = []
+
+    async def noisy_server(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        decoder = PacketDecoder()
+        while chunk := await reader.read(4096):
+            for pkt in decoder.feed(chunk):
+                if not isinstance(pkt, TranslatedDataPacket):
+                    continue
+                if pkt.device_function == DeviceFunction.READ_HOLD:
+                    # 1. Wrong datalogger (must be ignored completely)
+                    writer.write(
+                        make_inverter_td_reply(
+                            DeviceFunction.READ_HOLD,
+                            pkt.register,
+                            struct.pack("<HH", 999, 999),
+                            datalog="9999999999",
+                        )
+                    )
+                    # 2. Wrong inverter serial (must be ignored completely)
+                    writer.write(
+                        make_inverter_td_reply(
+                            DeviceFunction.READ_HOLD,
+                            pkt.register,
+                            struct.pack("<HH", 888, 888),
+                            serial="8888888888",
+                        )
+                    )
+                    # 3. Unrelated register for same device (updates cache, not reply)
+                    writer.write(
+                        make_inverter_td_reply(
+                            DeviceFunction.READ_HOLD,
+                            99,
+                            struct.pack("<H", 777),
+                        )
+                    )
+                    # 4. Short reply (1 reg instead of 2; must not match)
+                    writer.write(
+                        make_inverter_td_reply(
+                            DeviceFunction.READ_HOLD,
+                            pkt.register,
+                            struct.pack("<H", 111),
+                        )
+                    )
+                    # 5. Exact 2-register reply (satisfies pending request)
+                    writer.write(
+                        make_inverter_td_reply(
+                            DeviceFunction.READ_HOLD,
+                            pkt.register,
+                            struct.pack("<HH", 10, 20),
+                        )
+                    )
+                elif pkt.device_function == DeviceFunction.READ_INPUT:
+                    # Interleaved ReadInputAll (254B) must not satisfy 40-reg bank read
+                    writer.write(
+                        make_inverter_td_reply(
+                            DeviceFunction.READ_INPUT, 0, b"\x00" * 254
+                        )
+                    )
+                    # Exact 40-register (80B) bank reply
+                    writer.write(
+                        make_inverter_td_reply(
+                            DeviceFunction.READ_INPUT, 0, b"\x00" * 80
+                        )
+                    )
+                await writer.drain()
+        writer.close()
+
+    async with (
+        FakeInverterServer(noisy_server) as srv,
+        LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            read_timeout=0,
+            on_holding_update=holding_updates.append,
+        ) as client,
+    ):
+        regs = await client.read_holding(68, 2)
+        assert regs == {68: 10, 69: 20}
+        assert client.holdings.get(68) == 10
+        assert client.holdings.get(69) == 20
+        assert client.holdings.get(99) == 777
+        # Foreign device values (888, 999) were never cached or emitted
+        assert all(
+            999 not in u.values() and 888 not in u.values() for u in holding_updates
+        )
+
+        bank1_reply = await client.read_input_bank(0, 40)
+        assert len(bank1_reply.values) == 80

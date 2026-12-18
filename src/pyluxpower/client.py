@@ -45,7 +45,6 @@ from pyluxpower.packets import (
 )
 from pyluxpower.registers import HoldingState, InputAccumulator, InputData, TimeSlot
 
-type _PendingKey = tuple[type[Packet], str, DeviceFunction | None, int]
 type _Callback[T] = Callable[[T], Any]
 
 _LOGGER = logging.getLogger(__name__)
@@ -57,19 +56,26 @@ async def _invoke_callback[T](callback: _Callback[T], arg: T) -> None:
         await result
 
 
-def _reply_key(packet: Packet) -> _PendingKey:
-    if isinstance(packet, TranslatedDataPacket):
-        return (
-            TranslatedDataPacket,
-            packet.datalog,
-            packet.device_function,
-            packet.register,
-        )
-    if isinstance(packet, ReadParamPacket):
-        return (ReadParamPacket, packet.datalog, None, packet.register)
-    if isinstance(packet, WriteParamPacket):
-        return (WriteParamPacket, packet.datalog, None, packet.register)
-    return (HeartbeatPacket, packet.datalog, None, 0)
+def _matches_reply(request: Packet, reply: Packet) -> bool:
+    if type(request) is not type(reply) or request.datalog != reply.datalog:
+        return False
+    if isinstance(request, TranslatedDataPacket):
+        assert isinstance(reply, TranslatedDataPacket)
+        if (
+            request.inverter != reply.inverter
+            or request.device_function != reply.device_function
+            or request.register != reply.register
+        ):
+            return False
+        if request.device_function in (
+            DeviceFunction.READ_HOLD,
+            DeviceFunction.READ_INPUT,
+        ):
+            return len(reply.values) == request.first_u16() * 2
+        return True
+    assert isinstance(request, (ReadParamPacket, WriteParamPacket))
+    assert isinstance(reply, (ReadParamPacket, WriteParamPacket))
+    return request.register == reply.register
 
 
 class LuxPowerClient:
@@ -125,7 +131,7 @@ class LuxPowerClient:
         self._inputs: InputData | None = None
         self._holdings = HoldingState()
         self._command_lock = asyncio.Lock()
-        self._pending: tuple[_PendingKey, asyncio.Future[Packet]] | None = None
+        self._pending: tuple[Packet, asyncio.Future[Packet]] | None = None
         self._closing = False
 
     @property
@@ -287,11 +293,26 @@ class LuxPowerClient:
             self._callback_queue.put_nowait(None)
 
     async def _handle_packet(self, packet: Packet) -> None:
+        if packet.datalog != self._datalog:
+            _LOGGER.debug(
+                "Ignoring packet for datalog %s (expected %s)",
+                packet.datalog,
+                self._datalog,
+            )
+            return
+
         if isinstance(packet, HeartbeatPacket):
             if self._heartbeats and self._writer is not None:
                 self._writer.write(build_frame(packet))
                 await self._writer.drain()
         elif isinstance(packet, TranslatedDataPacket):
+            if packet.inverter != self._serial:
+                _LOGGER.debug(
+                    "Ignoring packet for inverter %s (expected %s)",
+                    packet.inverter,
+                    self._serial,
+                )
+                return
             if packet.device_function == DeviceFunction.READ_INPUT:
                 decoded = self._model.decode_input_packet(packet)
                 merged = self._accumulator.update(decoded)
@@ -307,8 +328,8 @@ class LuxPowerClient:
                 self._enqueue_callback(self._on_holding_update, pairs)
 
         if self._pending is not None:
-            expected_key, future = self._pending
-            if not future.done() and _reply_key(packet) == expected_key:
+            expected_req, future = self._pending
+            if not future.done() and _matches_reply(expected_req, packet):
                 future.set_result(packet)
 
     async def _send_and_wait_unlocked(self, packet: Packet) -> Packet:
@@ -317,7 +338,7 @@ class LuxPowerClient:
 
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Packet] = loop.create_future()
-        self._pending = (_reply_key(packet), future)
+        self._pending = (packet, future)
         try:
             self._writer.write(build_frame(packet))
             await self._writer.drain()
