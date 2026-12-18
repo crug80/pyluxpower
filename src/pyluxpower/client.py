@@ -30,6 +30,7 @@ from pyluxpower.const import (
 from pyluxpower.exceptions import (
     LuxPowerCommandError,
     LuxPowerConnectionError,
+    LuxPowerProtocolError,
     LuxPowerTimeoutError,
 )
 from pyluxpower.models import BaseInverterModel, GenericLXPModel, get_inverter_model
@@ -314,11 +315,15 @@ class LuxPowerClient:
                 )
                 return
             if packet.device_function == DeviceFunction.READ_INPUT:
-                decoded = self._model.decode_input_packet(packet)
-                merged = self._accumulator.update(decoded)
-                if merged is not None:
-                    self._inputs = merged
-                    self._enqueue_callback(self._on_input_data, merged)
+                try:
+                    decoded = self._model.decode_input_packet(packet)
+                except LuxPowerProtocolError as err:
+                    _LOGGER.debug("Skipping non-bank ReadInput packet: %s", err)
+                else:
+                    merged = self._accumulator.update(decoded)
+                    if merged is not None:
+                        self._inputs = merged
+                        self._enqueue_callback(self._on_input_data, merged)
             elif packet.device_function in (
                 DeviceFunction.READ_HOLD,
                 DeviceFunction.WRITE_SINGLE,

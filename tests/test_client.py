@@ -757,3 +757,10 @@ async def test_client_write_holding_multi_ack_and_cache() -> None:
         assert client.holdings.get(100) == 333
         assert client.holdings.get(101) == 444
         assert {100: 333, 101: 444} in holding_updates
+
+        # Partial READ_INPUT keeps connection alive and returns the raw packet
+        partial = await client.read_input_bank(5, 1)
+        assert partial.register == 5
+        assert len(partial.values) == 2
+        assert client.connected is True
+        assert client.inputs is None
