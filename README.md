@@ -43,6 +43,8 @@ asyncio.run(main())
 
 The `on_input_data` and `on_holding_update` callbacks are invoked **only** for spontaneous inverter packets, not for replies to active `poll_inputs()`, `read_*()`, or `write_*()` requests (which return results directly and still update `client.inputs` / `client.holdings`). Calling `connect()` resets both in-memory caches so stale values from a previous TCP session are never retained.
 
+`read_all_holdings()` skips individual holding register banks rejected by the inverter with `LuxPowerCommandError` for the remainder of the active TCP session (re-raising only if all banks fail, or on transport/timeout errors).
+
 ## Development
 
 ```bash

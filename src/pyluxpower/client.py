@@ -139,6 +139,7 @@ class LuxPowerClient:
         )
         self._inputs: InputData | None = None
         self._holdings = HoldingState()
+        self._unsupported_holding_banks: set[int] = set()
         self._lifecycle_lock = asyncio.Lock()
         self._command_lock = asyncio.Lock()
         self._pending: tuple[Packet, asyncio.Future[Packet]] | None = None
@@ -187,6 +188,7 @@ class LuxPowerClient:
             self._accumulator.reset()
             self._inputs = None
             self._holdings = HoldingState()
+            self._unsupported_holding_banks.clear()
             timeout = self._connect_timeout if self._connect_timeout > 0 else None
             try:
                 reader, writer = await asyncio.wait_for(
@@ -452,8 +454,29 @@ class LuxPowerClient:
 
     async def read_all_holdings(self) -> HoldingState:
         """Read all holding register banks for the configured model."""
+        succeeded = 0
+        last_error: LuxPowerCommandError | None = None
         for start_reg, count in self._model.holding_bank_ranges():
-            await self.read_holding(start_reg, count)
+            if start_reg in self._unsupported_holding_banks:
+                continue
+            try:
+                await self.read_holding(start_reg, count)
+            except LuxPowerCommandError as err:
+                _LOGGER.debug(
+                    "Skipping unsupported holding bank %d..%d for inverter %s: %s",
+                    start_reg,
+                    start_reg + count - 1,
+                    self._serial,
+                    err,
+                )
+                self._unsupported_holding_banks.add(start_reg)
+                last_error = err
+            else:
+                succeeded += 1
+
+        if succeeded == 0 and last_error is not None:
+            self._unsupported_holding_banks.clear()
+            raise last_error
         return self._holdings
 
     async def _write_holding_unlocked(self, register: int, value: int) -> int:
