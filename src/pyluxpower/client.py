@@ -334,6 +334,12 @@ class LuxPowerClient:
             )
             return
 
+        pending_future: asyncio.Future[Packet] | None = None
+        if self._pending is not None:
+            expected_req, future = self._pending
+            if not future.done() and _matches_reply(expected_req, packet):
+                pending_future = future
+
         if isinstance(packet, HeartbeatPacket):
             if self._heartbeats and self._writer is not None:
                 self._writer.write(build_frame(packet))
@@ -347,15 +353,16 @@ class LuxPowerClient:
                 )
                 return
             if packet.device_function == DeviceFunction.READ_INPUT:
-                try:
-                    decoded = self._model.decode_input_packet(packet)
-                except LuxPowerProtocolError as err:
-                    _LOGGER.debug("Skipping non-bank ReadInput packet: %s", err)
-                else:
-                    merged = self._accumulator.update(decoded)
-                    if merged is not None:
-                        self._inputs = merged
-                        self._enqueue_callback(self._on_input_data, merged)
+                if pending_future is None:
+                    try:
+                        decoded = self._model.decode_input_packet(packet)
+                    except LuxPowerProtocolError as err:
+                        _LOGGER.debug("Skipping non-bank ReadInput packet: %s", err)
+                    else:
+                        merged = self._accumulator.update(decoded)
+                        if merged is not None:
+                            self._inputs = merged
+                            self._enqueue_callback(self._on_input_data, merged)
             elif packet.device_function in (
                 DeviceFunction.READ_HOLD,
                 DeviceFunction.WRITE_SINGLE,
@@ -364,10 +371,8 @@ class LuxPowerClient:
                 self._holdings.update(pairs)
                 self._enqueue_callback(self._on_holding_update, pairs)
 
-        if self._pending is not None:
-            expected_req, future = self._pending
-            if not future.done() and _matches_reply(expected_req, packet):
-                future.set_result(packet)
+        if pending_future is not None:
+            pending_future.set_result(packet)
 
     async def _send_and_wait_unlocked(self, packet: Packet) -> Packet:
         if not self.connected or self._writer is None:
@@ -409,10 +414,18 @@ class LuxPowerClient:
 
     async def poll_inputs(self) -> InputData:
         """Actively poll all input banks supported by the configured model."""
+        accumulator = InputAccumulator(
+            required_banks=self._model.capabilities.input_banks
+        )
+        snapshot: InputData | None = None
         for start_reg, count in self._model.input_bank_ranges():
-            await self.read_input_bank(start_reg, count)
-        assert self._inputs is not None
-        return self._inputs
+            reply = await self.read_input_bank(start_reg, count)
+            decoded = self._model.decode_input_packet(reply)
+            snapshot = accumulator.update(decoded)
+        assert snapshot is not None
+        self._inputs = snapshot
+        self._enqueue_callback(self._on_input_data, snapshot)
+        return snapshot
 
     async def _read_holding_unlocked(
         self, register: int, count: int = 1

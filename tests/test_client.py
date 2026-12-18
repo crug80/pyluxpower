@@ -230,6 +230,7 @@ async def test_client_poll_and_commands_lxp6k() -> None:
             await client.connect()  # idempotent when already connected
 
             inputs = await client.poll_inputs()
+            await asyncio.sleep(0)
             assert inputs.status == 0x04
             assert inputs.soc == 75
             assert client.inputs == inputs
@@ -237,6 +238,7 @@ async def test_client_poll_and_commands_lxp6k() -> None:
 
             # Second full poll emits exactly one additional callback (not 3)
             await client.poll_inputs()
+            await asyncio.sleep(0)
             assert len(received_inputs) == 2
 
             holdings = await client.read_all_holdings()
@@ -817,3 +819,85 @@ async def test_client_connect_timeout_concurrent_connect_and_write_validation(
             await client.write_param(0, -5)
 
         await client.disconnect()
+
+
+async def test_client_poll_isolated_from_spontaneous_read_input_all() -> None:
+    """Spontaneous ReadInputAll or unknown ReadInput pushes never desync polling."""
+    callbacks: list[tuple[int, float, float]] = []
+    cycle = 0
+
+    def _bank_payload(register: int, marker: int) -> bytes:
+        buf = bytearray(80)
+        if register == 0:
+            struct.pack_into("<B", buf, 10, marker)  # soc
+        elif register == 40:
+            struct.pack_into("<I", buf, 0, marker * 10)  # e_pv_all_1 (kWh)
+        elif register == 80:
+            struct.pack_into("<H", buf, 2, marker * 10)  # max_chg_curr (A)
+        return bytes(buf)
+
+    async def server_with_push(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal cycle
+        decoder = PacketDecoder()
+        while chunk := await reader.read(4096):
+            for pkt in decoder.feed(chunk):
+                if (
+                    isinstance(pkt, TranslatedDataPacket)
+                    and pkt.device_function == DeviceFunction.READ_INPUT
+                ):
+                    if pkt.register == 0:
+                        cycle += 1
+                    writer.write(
+                        make_inverter_td_reply(
+                            DeviceFunction.READ_INPUT,
+                            pkt.register,
+                            _bank_payload(pkt.register, cycle),
+                        )
+                    )
+                    if cycle == 1 and pkt.register == 0:
+                        # Unsolicited non-bank ReadInput (must be skipped safely)
+                        writer.write(
+                            make_inverter_td_reply(
+                                DeviceFunction.READ_INPUT, 160, b"\x00\x00"
+                            )
+                        )
+                        # Interleaved spontaneous ReadInputAll(0, 0, 0) mid-poll
+                        writer.write(
+                            make_inverter_td_reply(
+                                DeviceFunction.READ_INPUT, 0, b"\x00" * 254
+                            )
+                        )
+                    await writer.drain()
+        writer.close()
+
+    async with (
+        FakeInverterServer(server_with_push) as srv,
+        LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            model="lxp_6k_hybrid",
+            read_timeout=0,
+            on_input_data=lambda d: callbacks.append(
+                (d.soc, d.e_pv_all_1, d.max_chg_curr)
+            ),
+        ) as client,
+    ):
+        for expected in (1, 2, 3):
+            snap = await client.poll_inputs()
+            assert (snap.soc, snap.e_pv_all_1, snap.max_chg_curr) == (
+                expected,
+                float(expected),
+                float(expected),
+            )
+
+        await asyncio.sleep(0)
+        assert callbacks == [
+            (0, 0.0, 0.0),
+            (1, 1.0, 1.0),
+            (2, 2.0, 2.0),
+            (3, 3.0, 3.0),
+        ]
