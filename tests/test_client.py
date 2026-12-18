@@ -960,3 +960,80 @@ async def test_client_connect_resets_session_cache() -> None:
         assert client.inputs is None
         assert client.holdings.registers == {}
         await client.disconnect()
+
+
+async def test_client_read_all_holdings_skips_unsupported_banks() -> None:
+    """read_all_holdings skips rejected banks per session and fails if all fail."""
+    requested_banks: list[int] = []
+    rejected_banks: set[int] = {200}
+
+    async def server_rejecting_banks(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        decoder = PacketDecoder()
+        while chunk := await reader.read(4096):
+            for pkt in decoder.feed(chunk):
+                if (
+                    isinstance(pkt, TranslatedDataPacket)
+                    and pkt.device_function == DeviceFunction.READ_HOLD
+                ):
+                    requested_banks.append(pkt.register)
+                    if pkt.register in rejected_banks:
+                        writer.write(make_inverter_error_reply(131, pkt.register))
+                    else:
+                        count = pkt.first_u16()
+                        writer.write(
+                            make_inverter_td_reply(
+                                DeviceFunction.READ_HOLD,
+                                pkt.register,
+                                b"\x00\x00" * count,
+                            )
+                        )
+                    await writer.drain()
+        writer.close()
+
+    async with FakeInverterServer(server_rejecting_banks) as srv:
+        client = LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            model="lxp_6k_hybrid",
+            read_timeout=0,
+        )
+        # 1. Single unsupported bank (200..239) is skipped without failing
+        await client.connect()
+        holdings = await client.read_all_holdings()
+        assert client.connected is True
+        assert holdings.get(21) == 0
+        assert holdings.get(200) is None
+        assert requested_banks == [0, 40, 80, 120, 160, 200]
+
+        # Subsequent poll skips bank 200 for the rest of the session
+        requested_banks.clear()
+        await client.read_all_holdings()
+        assert requested_banks == [0, 40, 80, 120, 160]
+
+        # Reconnecting clears unsupported set so bank 200 is probed again
+        await client.disconnect()
+        await client.connect()
+        requested_banks.clear()
+        await client.read_all_holdings()
+        assert requested_banks == [0, 40, 80, 120, 160, 200]
+
+        # 2. If ALL banks fail with READ_HOLD_ERROR, raise and allow retry
+        await client.disconnect()
+        rejected_banks.update({0, 40, 80, 120, 160, 200})
+        await client.connect()
+        requested_banks.clear()
+        with pytest.raises(LuxPowerCommandError, match="READ_HOLD_ERROR"):
+            await client.read_all_holdings()
+        assert requested_banks == [0, 40, 80, 120, 160, 200]
+        assert client._unsupported_holding_banks == set()
+
+        # Retry still attempts all banks after clearing the set
+        requested_banks.clear()
+        with pytest.raises(LuxPowerCommandError, match="READ_HOLD_ERROR"):
+            await client.read_all_holdings()
+        assert requested_banks == [0, 40, 80, 120, 160, 200]
+        await client.disconnect()
