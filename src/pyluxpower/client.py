@@ -428,6 +428,9 @@ class LuxPowerClient:
             return await self._write_holding_unlocked(int(register), value)
 
     async def _write_holding_multi_unlocked(self, register: int, values: bytes) -> None:
+        if not values or len(values) % 2 != 0:
+            raise ValueError("values must be a non-empty even number of bytes")
+        expected_count = len(values) // 2
         packet = TranslatedDataPacket(
             datalog=self._datalog,
             device_function=DeviceFunction.WRITE_MULTI,
@@ -435,7 +438,17 @@ class LuxPowerClient:
             register=register,
             values=values,
         )
-        await self._send_and_wait_unlocked(packet)
+        reply = await self._send_and_wait_unlocked(packet)
+        assert isinstance(reply, TranslatedDataPacket)
+        written = reply.first_u16()
+        if written != expected_count:
+            raise LuxPowerCommandError(
+                f"Failed to write {expected_count} holding registers at {register}: "
+                f"inverter confirmed {written}"
+            )
+        pairs = dict(packet.pairs())
+        self._holdings.update(pairs)
+        self._enqueue_callback(self._on_holding_update, pairs)
 
     async def write_holding_multi(
         self, register: int | HoldRegister, values: bytes
