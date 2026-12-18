@@ -4,8 +4,26 @@ from dataclasses import dataclass
 import struct
 
 from pyluxpower.const import (
+    CRC_LEN,
+    FRAME_HEADER_BODY_LEN,
+    FRAME_HEADER_LEN,
     FRAME_PREFIX,
+    FRAME_PREFIX_LEN,
+    FRAME_RESERVED_BYTE,
+    HEARTBEAT_BODY,
+    HEARTBEAT_FRAME_LEN,
+    PACKET_SOURCE_CLIENT,
+    PROTOCOL_V1,
+    PROTOCOL_V2,
+    READ_PARAM_REQ_LEN,
+    READ_PARAM_V1_MIN_LEN,
+    READ_PARAM_V2_MIN_LEN,
+    REGISTER_BYTE_LEN,
     SERIAL_LENGTH,
+    TRANSLATED_DATA_HEADER_OFFSET,
+    TRANSLATED_DATA_MIN_LEN,
+    WRITE_PARAM_REPLY_MIN_LEN,
+    WRITE_PARAM_REQ_MIN_LEN,
     DeviceErrorFunction,
     DeviceFunction,
     TcpFunction,
@@ -38,8 +56,11 @@ def _decode_serial(raw: bytes) -> str:
 def _pairs_from_bytes(values: bytes, start_register: int) -> list[tuple[int, int]]:
     """Decode little-endian 16-bit register pairs starting at ``start_register``."""
     return [
-        (start_register + idx, struct.unpack_from("<H", values, idx * 2)[0])
-        for idx in range(len(values) // 2)
+        (
+            start_register + idx,
+            struct.unpack_from("<H", values, idx * REGISTER_BYTE_LEN)[0],
+        )
+        for idx in range(len(values) // REGISTER_BYTE_LEN)
     ]
 
 
@@ -66,8 +87,10 @@ class TranslatedDataPacket:
 
     def first_u16(self) -> int:
         """Return the first register value as an unsigned 16-bit integer."""
-        if len(self.values) < 2:
-            raise LuxPowerProtocolError("Expected at least 2 value bytes")
+        if len(self.values) < REGISTER_BYTE_LEN:
+            raise LuxPowerProtocolError(
+                f"Expected at least {REGISTER_BYTE_LEN} value bytes"
+            )
         return int(struct.unpack_from("<H", self.values, 0)[0])
 
 
@@ -85,8 +108,10 @@ class ReadParamPacket:
 
     def first_u16(self) -> int:
         """Return the first parameter value as an unsigned 16-bit integer."""
-        if len(self.values) < 2:
-            raise LuxPowerProtocolError("Expected at least 2 value bytes")
+        if len(self.values) < REGISTER_BYTE_LEN:
+            raise LuxPowerProtocolError(
+                f"Expected at least {REGISTER_BYTE_LEN} value bytes"
+            )
         return int(struct.unpack_from("<H", self.values, 0)[0])
 
 
@@ -104,8 +129,10 @@ class WriteParamPacket:
 
     def first_u16(self) -> int:
         """Return the first parameter value as an unsigned 16-bit integer."""
-        if len(self.values) < 2:
-            raise LuxPowerProtocolError("Expected at least 2 value bytes")
+        if len(self.values) < REGISTER_BYTE_LEN:
+            raise LuxPowerProtocolError(
+                f"Expected at least {REGISTER_BYTE_LEN} value bytes"
+            )
         return int(struct.unpack_from("<H", self.values, 0)[0])
 
 
@@ -119,43 +146,51 @@ def build_frame(packet: Packet) -> bytes:
     datalog_bytes = validate_serial(packet.datalog)
 
     if isinstance(packet, HeartbeatPacket):
-        protocol = 2
+        protocol = PROTOCOL_V2
         tcp_function = TcpFunction.HEARTBEAT
-        body = b"\x00"
+        body = HEARTBEAT_BODY
     elif isinstance(packet, TranslatedDataPacket):
         inverter_bytes = validate_serial(packet.inverter)
         tcp_function = TcpFunction.TRANSLATED_DATA
         if packet.device_function == DeviceFunction.WRITE_MULTI:
-            protocol = 2
-            reg_count = len(packet.values) // 2
+            protocol = PROTOCOL_V2
+            reg_count = len(packet.values) // REGISTER_BYTE_LEN
             inner = (
-                bytes((0, int(packet.device_function)))
+                bytes((PACKET_SOURCE_CLIENT, int(packet.device_function)))
                 + inverter_bytes
                 + struct.pack("<HHB", packet.register, reg_count, len(packet.values))
                 + packet.values
             )
         else:
-            protocol = 1
+            protocol = PROTOCOL_V1
             inner = (
-                bytes((0, int(packet.device_function)))
+                bytes((PACKET_SOURCE_CLIENT, int(packet.device_function)))
                 + inverter_bytes
                 + struct.pack("<H", packet.register)
                 + packet.values
             )
-        body = struct.pack("<H", len(inner) + 2) + inner + crc16_modbus_bytes(inner)
+        body = (
+            struct.pack("<H", len(inner) + CRC_LEN) + inner + crc16_modbus_bytes(inner)
+        )
     elif isinstance(packet, ReadParamPacket):
-        protocol = 2
+        protocol = PROTOCOL_V2
         tcp_function = TcpFunction.READ_PARAM
         body = struct.pack("<H", packet.register)
     else:
-        protocol = 2
+        protocol = PROTOCOL_V2
         tcp_function = TcpFunction.WRITE_PARAM
         body = struct.pack("<HH", packet.register, len(packet.values)) + packet.values
 
-    frame_payload_len = 12 + len(body)
+    frame_payload_len = FRAME_HEADER_BODY_LEN + len(body)
     header = (
         FRAME_PREFIX
-        + struct.pack("<HHBB", protocol, frame_payload_len, 1, int(tcp_function))
+        + struct.pack(
+            "<HHBB",
+            protocol,
+            frame_payload_len,
+            FRAME_RESERVED_BYTE,
+            int(tcp_function),
+        )
         + datalog_bytes
     )
     return header + body
@@ -163,13 +198,13 @@ def build_frame(packet: Packet) -> bytes:
 
 def parse_frame(data: bytes) -> Packet:
     """Parse a complete raw LuxPower TCP frame into a typed packet."""
-    if len(data) < 18:
+    if len(data) < FRAME_HEADER_LEN:
         raise LuxPowerProtocolError(f"Packet too short ({len(data)} bytes)")
-    if data[:2] != FRAME_PREFIX:
+    if data[: len(FRAME_PREFIX)] != FRAME_PREFIX:
         raise LuxPowerProtocolError(f"Invalid packet prefix: {data[:2]!r}")
 
-    protocol, payload_len = struct.unpack_from("<HH", data, 2)
-    frame_len = 6 + payload_len
+    protocol, payload_len = struct.unpack_from("<HH", data, len(FRAME_PREFIX))
+    frame_len = FRAME_PREFIX_LEN + payload_len
     if len(data) < frame_len:
         raise LuxPowerProtocolError(
             f"Incomplete frame: got {len(data)} bytes, expected {frame_len}"
@@ -181,7 +216,7 @@ def parse_frame(data: bytes) -> Packet:
     except ValueError as err:
         raise LuxPowerProtocolError(f"Unknown TcpFunction: {frame[7]}") from err
 
-    datalog = _decode_serial(frame[8:18])
+    datalog = _decode_serial(frame[8:FRAME_HEADER_LEN])
 
     if tcp_function == TcpFunction.HEARTBEAT:
         return _parse_heartbeat(frame, datalog)
@@ -193,21 +228,23 @@ def parse_frame(data: bytes) -> Packet:
 
 
 def _parse_heartbeat(frame: bytes, datalog: str) -> HeartbeatPacket:
-    if len(frame) < 19:
+    if len(frame) < HEARTBEAT_FRAME_LEN:
         raise LuxPowerProtocolError("Heartbeat packet too short")
-    if frame[18] != 0:
-        raise LuxPowerProtocolError(f"Heartbeat with non-zero length byte: {frame[18]}")
+    if frame[FRAME_HEADER_LEN] != 0:
+        raise LuxPowerProtocolError(
+            f"Heartbeat with non-zero length byte: {frame[FRAME_HEADER_LEN]}"
+        )
     return HeartbeatPacket(datalog=datalog)
 
 
 def _parse_translated_data(
     frame: bytes, protocol: int, datalog: str
 ) -> TranslatedDataPacket:
-    if len(frame) < 38:
+    if len(frame) < TRANSLATED_DATA_MIN_LEN:
         raise LuxPowerProtocolError("TranslatedData packet too short")
 
-    payload = frame[20:-2]
-    checksum = frame[-2:]
+    payload = frame[TRANSLATED_DATA_HEADER_OFFSET:-CRC_LEN]
+    checksum = frame[-CRC_LEN:]
     expected_checksum = crc16_modbus_bytes(payload)
     if checksum != expected_checksum:
         raise LuxPowerProtocolError(
@@ -226,26 +263,26 @@ def _parse_translated_data(
     except ValueError as err:
         raise LuxPowerProtocolError(f"Unknown DeviceFunction: {raw_func}") from err
 
-    inverter = _decode_serial(payload[2:12])
+    inverter = _decode_serial(payload[2 : 2 + SERIAL_LENGTH])
     register = struct.unpack_from("<H", payload, 12)[0]
-    is_client_request = payload[0] == 0
+    is_client_request = payload[0] == PACKET_SOURCE_CLIENT
 
     if (
         device_function == DeviceFunction.WRITE_MULTI
-        and protocol != 1
+        and protocol != PROTOCOL_V1
         and is_client_request
     ):
         value_len = payload[16]
         values = payload[17:]
     elif (
-        protocol != 1
+        protocol != PROTOCOL_V1
         and not is_client_request
         and device_function in (DeviceFunction.READ_HOLD, DeviceFunction.READ_INPUT)
     ):
         value_len = payload[14]
         values = payload[15:]
     else:
-        value_len = 2
+        value_len = REGISTER_BYTE_LEN
         values = payload[14:]
 
     if len(values) != value_len:
@@ -265,21 +302,23 @@ def _parse_translated_data(
 
 
 def _parse_read_param(frame: bytes, protocol: int, datalog: str) -> ReadParamPacket:
-    if len(frame) == 20:
-        register = struct.unpack_from("<H", frame, 18)[0]
+    if len(frame) == READ_PARAM_REQ_LEN:
+        register = struct.unpack_from("<H", frame, FRAME_HEADER_LEN)[0]
         return ReadParamPacket(datalog=datalog, register=register)
 
-    min_len = 24 if protocol == 2 else 22
+    min_len = (
+        READ_PARAM_V2_MIN_LEN if protocol == PROTOCOL_V2 else READ_PARAM_V1_MIN_LEN
+    )
     if len(frame) < min_len:
         raise LuxPowerProtocolError("ReadParam packet too short")
 
-    register = struct.unpack_from("<H", frame, 18)[0]
-    if protocol == 2:
-        value_len = struct.unpack_from("<H", frame, 20)[0]
-        values = frame[22:]
+    register = struct.unpack_from("<H", frame, FRAME_HEADER_LEN)[0]
+    if protocol == PROTOCOL_V2:
+        value_len = struct.unpack_from("<H", frame, READ_PARAM_REQ_LEN)[0]
+        values = frame[READ_PARAM_V1_MIN_LEN:]
     else:
-        value_len = 2
-        values = frame[20:]
+        value_len = REGISTER_BYTE_LEN
+        values = frame[READ_PARAM_REQ_LEN:]
 
     if len(values) != value_len:
         raise LuxPowerProtocolError(
@@ -290,9 +329,9 @@ def _parse_read_param(frame: bytes, protocol: int, datalog: str) -> ReadParamPac
 
 
 def _parse_write_param(frame: bytes, datalog: str) -> WriteParamPacket:
-    if len(frame) >= 24:
-        register, value_len = struct.unpack_from("<HH", frame, 18)
-        values = frame[22:]
+    if len(frame) >= WRITE_PARAM_REQ_MIN_LEN:
+        register, value_len = struct.unpack_from("<HH", frame, FRAME_HEADER_LEN)
+        values = frame[READ_PARAM_V1_MIN_LEN:]
         if len(values) != value_len:
             msg = (
                 f"WriteParam length mismatch: values={len(values)}, "
@@ -301,14 +340,15 @@ def _parse_write_param(frame: bytes, datalog: str) -> WriteParamPacket:
             raise LuxPowerProtocolError(msg)
         return WriteParamPacket(datalog=datalog, register=register, values=values)
 
-    if len(frame) < 21:
+    if len(frame) < WRITE_PARAM_REPLY_MIN_LEN:
         raise LuxPowerProtocolError("WriteParam packet too short")
 
-    register = frame[18]
-    values = frame[19:]
-    if len(values) != 2:
+    register = frame[FRAME_HEADER_LEN]
+    values = frame[HEARTBEAT_FRAME_LEN:]
+    if len(values) != REGISTER_BYTE_LEN:
         raise LuxPowerProtocolError(
-            f"WriteParam length mismatch: values={len(values)}, expected=2"
+            f"WriteParam length mismatch: values={len(values)}, "
+            f"expected={REGISTER_BYTE_LEN}"
         )
 
     return WriteParamPacket(datalog=datalog, register=register, values=values)
@@ -330,14 +370,14 @@ class PacketDecoder:
             self._buffer.extend(chunk)
 
         packets: list[Packet] = []
-        while len(self._buffer) >= 6:
-            if bytes(self._buffer[:2]) != FRAME_PREFIX:
-                bad_prefix = bytes(self._buffer[:2])
+        while len(self._buffer) >= FRAME_PREFIX_LEN:
+            if bytes(self._buffer[: len(FRAME_PREFIX)]) != FRAME_PREFIX:
+                bad_prefix = bytes(self._buffer[: len(FRAME_PREFIX)])
                 self._buffer.clear()
                 raise LuxPowerProtocolError(f"Invalid frame header: {bad_prefix!r}")
 
             payload_len = struct.unpack_from("<H", self._buffer, 4)[0]
-            frame_len = 6 + payload_len
+            frame_len = FRAME_PREFIX_LEN + payload_len
             if len(self._buffer) < frame_len:
                 break
 

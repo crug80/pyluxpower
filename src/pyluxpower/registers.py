@@ -4,7 +4,28 @@ from dataclasses import dataclass, field
 import struct
 
 from pyluxpower.const import (
+    BANK4_FULL_MIN_BYTES,
+    BANK4_MIN_BYTES,
+    BANK_BYTE_LEN,
+    DEFAULT_CURRENT_SCALE,
+    INPUT_ALL_MIN_BYTES,
+    INPUT_ALL_WITH_GEN_BYTES,
+    INPUT_BANK_1_START,
+    INPUT_BANK_2_START,
+    INPUT_BANK_3_START,
+    INPUT_BANK_4_START,
+    MAX_HOUR,
+    MAX_MINUTE,
+    MIN_HOUR,
+    MIN_MINUTE,
+    REGISTER_BYTE_LEN,
+    SCALE_HUNDREDTH,
+    SCALE_TENTH,
+    SCALE_THOUSANDTH,
+    TIME_SLOT_BYTE_LEN,
     TIME_SLOT_REGISTERS,
+    HoldRegister,
+    InputRegister,
     Register21Bit,
     Register110Bit,
     TimeSlotType,
@@ -17,16 +38,21 @@ from pyluxpower.const import (
 from pyluxpower.exceptions import LuxPowerProtocolError
 
 
-def _u16(data: bytes, offset: int) -> int:
-    return int(struct.unpack_from("<H", data, offset)[0])
+def _reg_offset(register: InputRegister, base: int) -> int:
+    return (int(register) - base) * REGISTER_BYTE_LEN
 
 
-def _u32(data: bytes, offset: int) -> int:
-    return int(struct.unpack_from("<I", data, offset)[0])
+def _reg_u16(data: bytes, register: InputRegister, base: int) -> int:
+    return int(struct.unpack_from("<H", data, _reg_offset(register, base))[0])
 
 
-def _i8(data: bytes, offset: int) -> int:
-    return int(struct.unpack_from("<b", data, offset)[0])
+def _reg_u32(data: bytes, register: InputRegister, base: int) -> int:
+    return int(struct.unpack_from("<I", data, _reg_offset(register, base))[0])
+
+
+def _reg_i8_pair(data: bytes, register: InputRegister, base: int) -> tuple[int, int]:
+    low, high = struct.unpack_from("<bb", data, _reg_offset(register, base))
+    return (int(low), int(high))
 
 
 @dataclass(frozen=True)
@@ -81,31 +107,33 @@ class InputBank1:
     @classmethod
     def from_bytes(cls, data: bytes) -> "InputBank1":
         """Parse 80 raw bytes of input registers 0-39."""
-        if len(data) != 80:
+        if len(data) != BANK_BYTE_LEN:
             raise LuxPowerProtocolError(
-                f"InputBank1 requires 80 bytes, got {len(data)}"
+                f"InputBank1 requires {BANK_BYTE_LEN} bytes, got {len(data)}"
             )
 
-        p_pv_1 = _u16(data, 14)
-        p_pv_2 = _u16(data, 16)
-        p_pv_3 = _u16(data, 18)
-        p_charge = _u16(data, 20)
-        p_discharge = _u16(data, 22)
-        p_to_grid = _u16(data, 52)
-        p_to_user = _u16(data, 54)
-        e_pv_day_1 = _u16(data, 56) / 10.0
-        e_pv_day_2 = _u16(data, 58) / 10.0
-        e_pv_day_3 = _u16(data, 60) / 10.0
+        base = INPUT_BANK_1_START
+        soc, soh = _reg_i8_pair(data, InputRegister.SOC_SOH, base)
+        p_pv_1 = _reg_u16(data, InputRegister.P_PV_1, base)
+        p_pv_2 = _reg_u16(data, InputRegister.P_PV_2, base)
+        p_pv_3 = _reg_u16(data, InputRegister.P_PV_3, base)
+        p_charge = _reg_u16(data, InputRegister.P_CHARGE, base)
+        p_discharge = _reg_u16(data, InputRegister.P_DISCHARGE, base)
+        p_to_grid = _reg_u16(data, InputRegister.P_TO_GRID, base)
+        p_to_user = _reg_u16(data, InputRegister.P_TO_USER, base)
+        e_pv_day_1 = _reg_u16(data, InputRegister.E_PV_DAY_1, base) / SCALE_TENTH
+        e_pv_day_2 = _reg_u16(data, InputRegister.E_PV_DAY_2, base) / SCALE_TENTH
+        e_pv_day_3 = _reg_u16(data, InputRegister.E_PV_DAY_3, base) / SCALE_TENTH
 
         return cls(
-            status=_u16(data, 0),
-            v_pv_1=_u16(data, 2) / 10.0,
-            v_pv_2=_u16(data, 4) / 10.0,
-            v_pv_3=_u16(data, 6) / 10.0,
-            v_bat=_u16(data, 8) / 10.0,
-            soc=_i8(data, 10),
-            soh=_i8(data, 11),
-            internal_fault=_u16(data, 12),
+            status=_reg_u16(data, InputRegister.STATUS, base),
+            v_pv_1=_reg_u16(data, InputRegister.V_PV_1, base) / SCALE_TENTH,
+            v_pv_2=_reg_u16(data, InputRegister.V_PV_2, base) / SCALE_TENTH,
+            v_pv_3=_reg_u16(data, InputRegister.V_PV_3, base) / SCALE_TENTH,
+            v_bat=_reg_u16(data, InputRegister.V_BAT, base) / SCALE_TENTH,
+            soc=soc,
+            soh=soh,
+            internal_fault=_reg_u16(data, InputRegister.INTERNAL_FAULT, base),
             p_pv=p_pv_1 + p_pv_2 + p_pv_3,
             p_pv_1=p_pv_1,
             p_pv_2=p_pv_2,
@@ -113,19 +141,19 @@ class InputBank1:
             p_battery=p_charge - p_discharge,
             p_charge=p_charge,
             p_discharge=p_discharge,
-            v_ac_r=_u16(data, 24) / 10.0,
-            v_ac_s=_u16(data, 26) / 10.0,
-            v_ac_t=_u16(data, 28) / 10.0,
-            f_ac=_u16(data, 30) / 100.0,
-            p_inv=_u16(data, 32),
-            p_rec=_u16(data, 34),
-            pf=_u16(data, 38) / 1000.0,
-            v_eps_r=_u16(data, 40) / 10.0,
-            v_eps_s=_u16(data, 42) / 10.0,
-            v_eps_t=_u16(data, 44) / 10.0,
-            f_eps=_u16(data, 46) / 100.0,
-            p_eps=_u16(data, 48),
-            s_eps=_u16(data, 50),
+            v_ac_r=_reg_u16(data, InputRegister.V_AC_R, base) / SCALE_TENTH,
+            v_ac_s=_reg_u16(data, InputRegister.V_AC_S, base) / SCALE_TENTH,
+            v_ac_t=_reg_u16(data, InputRegister.V_AC_T, base) / SCALE_TENTH,
+            f_ac=_reg_u16(data, InputRegister.F_AC, base) / SCALE_HUNDREDTH,
+            p_inv=_reg_u16(data, InputRegister.P_INV, base),
+            p_rec=_reg_u16(data, InputRegister.P_REC, base),
+            pf=_reg_u16(data, InputRegister.PF, base) / SCALE_THOUSANDTH,
+            v_eps_r=_reg_u16(data, InputRegister.V_EPS_R, base) / SCALE_TENTH,
+            v_eps_s=_reg_u16(data, InputRegister.V_EPS_S, base) / SCALE_TENTH,
+            v_eps_t=_reg_u16(data, InputRegister.V_EPS_T, base) / SCALE_TENTH,
+            f_eps=_reg_u16(data, InputRegister.F_EPS, base) / SCALE_HUNDREDTH,
+            p_eps=_reg_u16(data, InputRegister.P_EPS, base),
+            s_eps=_reg_u16(data, InputRegister.S_EPS, base),
             p_grid=p_to_user - p_to_grid,
             p_to_grid=p_to_grid,
             p_to_user=p_to_user,
@@ -133,15 +161,19 @@ class InputBank1:
             e_pv_day_1=e_pv_day_1,
             e_pv_day_2=e_pv_day_2,
             e_pv_day_3=e_pv_day_3,
-            e_inv_day=_u16(data, 62) / 10.0,
-            e_rec_day=_u16(data, 64) / 10.0,
-            e_chg_day=_u16(data, 66) / 10.0,
-            e_dischg_day=_u16(data, 68) / 10.0,
-            e_eps_day=_u16(data, 70) / 10.0,
-            e_to_grid_day=_u16(data, 72) / 10.0,
-            e_to_user_day=_u16(data, 74) / 10.0,
-            v_bus_1=_u16(data, 76) / 10.0,
-            v_bus_2=_u16(data, 78) / 10.0,
+            e_inv_day=_reg_u16(data, InputRegister.E_INV_DAY, base) / SCALE_TENTH,
+            e_rec_day=_reg_u16(data, InputRegister.E_REC_DAY, base) / SCALE_TENTH,
+            e_chg_day=_reg_u16(data, InputRegister.E_CHG_DAY, base) / SCALE_TENTH,
+            e_dischg_day=_reg_u16(data, InputRegister.E_DISCHG_DAY, base) / SCALE_TENTH,
+            e_eps_day=_reg_u16(data, InputRegister.E_EPS_DAY, base) / SCALE_TENTH,
+            e_to_grid_day=(
+                _reg_u16(data, InputRegister.E_TO_GRID_DAY, base) / SCALE_TENTH
+            ),
+            e_to_user_day=(
+                _reg_u16(data, InputRegister.E_TO_USER_DAY, base) / SCALE_TENTH
+            ),
+            v_bus_1=_reg_u16(data, InputRegister.V_BUS_1, base) / SCALE_TENTH,
+            v_bus_2=_reg_u16(data, InputRegister.V_BUS_2, base) / SCALE_TENTH,
         )
 
 
@@ -171,34 +203,39 @@ class InputBank2:
     @classmethod
     def from_bytes(cls, data: bytes) -> "InputBank2":
         """Parse 80 raw bytes of input registers 40-79."""
-        if len(data) != 80:
+        if len(data) != BANK_BYTE_LEN:
             raise LuxPowerProtocolError(
-                f"InputBank2 requires 80 bytes, got {len(data)}"
+                f"InputBank2 requires {BANK_BYTE_LEN} bytes, got {len(data)}"
             )
 
-        e_pv_all_1 = _u32(data, 0) / 10.0
-        e_pv_all_2 = _u32(data, 4) / 10.0
-        e_pv_all_3 = _u32(data, 8) / 10.0
+        base = INPUT_BANK_2_START
+        e_pv_all_1 = _reg_u32(data, InputRegister.E_PV_ALL_1, base) / SCALE_TENTH
+        e_pv_all_2 = _reg_u32(data, InputRegister.E_PV_ALL_2, base) / SCALE_TENTH
+        e_pv_all_3 = _reg_u32(data, InputRegister.E_PV_ALL_3, base) / SCALE_TENTH
 
         return cls(
             e_pv_all=round(e_pv_all_1 + e_pv_all_2 + e_pv_all_3, 1),
             e_pv_all_1=e_pv_all_1,
             e_pv_all_2=e_pv_all_2,
             e_pv_all_3=e_pv_all_3,
-            e_inv_all=_u32(data, 12) / 10.0,
-            e_rec_all=_u32(data, 16) / 10.0,
-            e_chg_all=_u32(data, 20) / 10.0,
-            e_dischg_all=_u32(data, 24) / 10.0,
-            e_eps_all=_u32(data, 28) / 10.0,
-            e_to_grid_all=_u32(data, 32) / 10.0,
-            e_to_user_all=_u32(data, 36) / 10.0,
-            fault_code=_u32(data, 40),
-            warning_code=_u32(data, 44),
-            t_inner=_u16(data, 48),
-            t_rad_1=_u16(data, 50),
-            t_rad_2=_u16(data, 52),
-            t_bat=_u16(data, 54),
-            runtime=_u32(data, 58),
+            e_inv_all=_reg_u32(data, InputRegister.E_INV_ALL, base) / SCALE_TENTH,
+            e_rec_all=_reg_u32(data, InputRegister.E_REC_ALL, base) / SCALE_TENTH,
+            e_chg_all=_reg_u32(data, InputRegister.E_CHG_ALL, base) / SCALE_TENTH,
+            e_dischg_all=_reg_u32(data, InputRegister.E_DISCHG_ALL, base) / SCALE_TENTH,
+            e_eps_all=_reg_u32(data, InputRegister.E_EPS_ALL, base) / SCALE_TENTH,
+            e_to_grid_all=(
+                _reg_u32(data, InputRegister.E_TO_GRID_ALL, base) / SCALE_TENTH
+            ),
+            e_to_user_all=(
+                _reg_u32(data, InputRegister.E_TO_USER_ALL, base) / SCALE_TENTH
+            ),
+            fault_code=_reg_u32(data, InputRegister.FAULT_CODE, base),
+            warning_code=_reg_u32(data, InputRegister.WARNING_CODE, base),
+            t_inner=_reg_u16(data, InputRegister.T_INNER, base),
+            t_rad_1=_reg_u16(data, InputRegister.T_RAD_1, base),
+            t_rad_2=_reg_u16(data, InputRegister.T_RAD_2, base),
+            t_bat=_reg_u16(data, InputRegister.T_BAT, base),
+            runtime=_reg_u32(data, InputRegister.RUNTIME, base),
         )
 
 
@@ -235,41 +272,53 @@ class InputBank3:
     vbat_inv: float
 
     @classmethod
-    def from_bytes(cls, data: bytes, *, current_scale: float = 100.0) -> "InputBank3":
+    def from_bytes(
+        cls, data: bytes, *, current_scale: float = DEFAULT_CURRENT_SCALE
+    ) -> "InputBank3":
         """Parse 80 raw bytes of input registers 80-119."""
-        if len(data) != 80:
+        if len(data) != BANK_BYTE_LEN:
             raise LuxPowerProtocolError(
-                f"InputBank3 requires 80 bytes, got {len(data)}"
+                f"InputBank3 requires {BANK_BYTE_LEN} bytes, got {len(data)}"
             )
 
+        base = INPUT_BANK_3_START
         return cls(
-            max_chg_curr=_u16(data, 2) / current_scale,
-            max_dischg_curr=_u16(data, 4) / current_scale,
-            charge_volt_ref=_u16(data, 6) / 10.0,
-            dischg_cut_volt=_u16(data, 8) / 10.0,
-            bat_status_0=_u16(data, 10),
-            bat_status_1=_u16(data, 12),
-            bat_status_2=_u16(data, 14),
-            bat_status_3=_u16(data, 16),
-            bat_status_4=_u16(data, 18),
-            bat_status_5=_u16(data, 20),
-            bat_status_6=_u16(data, 22),
-            bat_status_7=_u16(data, 24),
-            bat_status_8=_u16(data, 26),
-            bat_status_9=_u16(data, 28),
-            bat_status_inv=_u16(data, 30),
-            bat_count=_u16(data, 32),
-            bat_capacity=_u16(data, 34),
-            bat_current=_u16(data, 36) / 100.0,
-            bms_event_1=_u16(data, 38),
-            bms_event_2=_u16(data, 40),
-            max_cell_voltage=_u16(data, 42) / 1000.0,
-            min_cell_voltage=_u16(data, 44) / 1000.0,
-            max_cell_temp=_u16(data, 46) / 10.0,
-            min_cell_temp=_u16(data, 48) / 10.0,
-            bms_fw_update_state=_u16(data, 50),
-            cycle_count=_u16(data, 52),
-            vbat_inv=_u16(data, 54) / 10.0,
+            max_chg_curr=_reg_u16(data, InputRegister.MAX_CHG_CURR, base)
+            / current_scale,
+            max_dischg_curr=_reg_u16(data, InputRegister.MAX_DISCHG_CURR, base)
+            / current_scale,
+            charge_volt_ref=_reg_u16(data, InputRegister.CHARGE_VOLT_REF, base)
+            / SCALE_TENTH,
+            dischg_cut_volt=_reg_u16(data, InputRegister.DISCHG_CUT_VOLT, base)
+            / SCALE_TENTH,
+            bat_status_0=_reg_u16(data, InputRegister.BAT_STATUS_0, base),
+            bat_status_1=_reg_u16(data, InputRegister.BAT_STATUS_1, base),
+            bat_status_2=_reg_u16(data, InputRegister.BAT_STATUS_2, base),
+            bat_status_3=_reg_u16(data, InputRegister.BAT_STATUS_3, base),
+            bat_status_4=_reg_u16(data, InputRegister.BAT_STATUS_4, base),
+            bat_status_5=_reg_u16(data, InputRegister.BAT_STATUS_5, base),
+            bat_status_6=_reg_u16(data, InputRegister.BAT_STATUS_6, base),
+            bat_status_7=_reg_u16(data, InputRegister.BAT_STATUS_7, base),
+            bat_status_8=_reg_u16(data, InputRegister.BAT_STATUS_8, base),
+            bat_status_9=_reg_u16(data, InputRegister.BAT_STATUS_9, base),
+            bat_status_inv=_reg_u16(data, InputRegister.BAT_STATUS_INV, base),
+            bat_count=_reg_u16(data, InputRegister.BAT_COUNT, base),
+            bat_capacity=_reg_u16(data, InputRegister.BAT_CAPACITY, base),
+            bat_current=_reg_u16(data, InputRegister.BAT_CURRENT, base)
+            / SCALE_HUNDREDTH,
+            bms_event_1=_reg_u16(data, InputRegister.BMS_EVENT_1, base),
+            bms_event_2=_reg_u16(data, InputRegister.BMS_EVENT_2, base),
+            max_cell_voltage=_reg_u16(data, InputRegister.MAX_CELL_VOLTAGE, base)
+            / SCALE_THOUSANDTH,
+            min_cell_voltage=_reg_u16(data, InputRegister.MIN_CELL_VOLTAGE, base)
+            / SCALE_THOUSANDTH,
+            max_cell_temp=_reg_u16(data, InputRegister.MAX_CELL_TEMP, base)
+            / SCALE_TENTH,
+            min_cell_temp=_reg_u16(data, InputRegister.MIN_CELL_TEMP, base)
+            / SCALE_TENTH,
+            bms_fw_update_state=_reg_u16(data, InputRegister.BMS_FW_UPDATE_STATE, base),
+            cycle_count=_reg_u16(data, InputRegister.CYCLE_COUNT, base),
+            vbat_inv=_reg_u16(data, InputRegister.VBAT_INV, base) / SCALE_TENTH,
         )
 
 
@@ -296,18 +345,19 @@ class InputBank4:
     @classmethod
     def from_bytes(cls, data: bytes) -> "InputBank4":
         """Parse 14-byte partial or >=38-byte full input registers 120-159."""
-        if len(data) < 14:
+        if len(data) < BANK4_MIN_BYTES:
             raise LuxPowerProtocolError(
-                f"InputBank4 requires at least 14 bytes, got {len(data)}"
+                f"InputBank4 requires at least {BANK4_MIN_BYTES} bytes, got {len(data)}"
             )
 
-        v_gen = _u16(data, 2) / 10.0
-        f_gen = _u16(data, 4) / 100.0
-        p_gen = _u16(data, 6)
-        e_gen_day = _u16(data, 8) / 10.0
-        e_gen_all = _u32(data, 10) / 10.0
+        base = INPUT_BANK_4_START
+        v_gen = _reg_u16(data, InputRegister.V_GEN, base) / SCALE_TENTH
+        f_gen = _reg_u16(data, InputRegister.F_GEN, base) / SCALE_HUNDREDTH
+        p_gen = _reg_u16(data, InputRegister.P_GEN, base)
+        e_gen_day = _reg_u16(data, InputRegister.E_GEN_DAY, base) / SCALE_TENTH
+        e_gen_all = _reg_u32(data, InputRegister.E_GEN_ALL, base) / SCALE_TENTH
 
-        if len(data) < 38:
+        if len(data) < BANK4_FULL_MIN_BYTES:
             return cls(
                 v_gen=v_gen,
                 f_gen=f_gen,
@@ -322,16 +372,16 @@ class InputBank4:
             p_gen=p_gen,
             e_gen_day=e_gen_day,
             e_gen_all=e_gen_all,
-            v_eps_l1=_u16(data, 14) / 10.0,
-            v_eps_l2=_u16(data, 16) / 10.0,
-            p_eps_l1=_u16(data, 18),
-            p_eps_l2=_u16(data, 20),
-            s_eps_l1=_u16(data, 22),
-            s_eps_l2=_u16(data, 24),
-            e_eps_l1_day=_u16(data, 26) / 10.0,
-            e_eps_l2_day=_u16(data, 28) / 10.0,
-            e_eps_l1_all=_u32(data, 30) / 10.0,
-            e_eps_l2_all=_u32(data, 34) / 10.0,
+            v_eps_l1=_reg_u16(data, InputRegister.V_EPS_L1, base) / SCALE_TENTH,
+            v_eps_l2=_reg_u16(data, InputRegister.V_EPS_L2, base) / SCALE_TENTH,
+            p_eps_l1=_reg_u16(data, InputRegister.P_EPS_L1, base),
+            p_eps_l2=_reg_u16(data, InputRegister.P_EPS_L2, base),
+            s_eps_l1=_reg_u16(data, InputRegister.S_EPS_L1, base),
+            s_eps_l2=_reg_u16(data, InputRegister.S_EPS_L2, base),
+            e_eps_l1_day=_reg_u16(data, InputRegister.E_EPS_L1_DAY, base) / SCALE_TENTH,
+            e_eps_l2_day=_reg_u16(data, InputRegister.E_EPS_L2_DAY, base) / SCALE_TENTH,
+            e_eps_l1_all=_reg_u32(data, InputRegister.E_EPS_L1_ALL, base) / SCALE_TENTH,
+            e_eps_l2_all=_reg_u32(data, InputRegister.E_EPS_L2_ALL, base) / SCALE_TENTH,
         )
 
 
@@ -589,17 +639,29 @@ class InputData:
         )
 
 
-def parse_input_all(values: bytes, *, current_scale: float = 100.0) -> InputData:
+def parse_input_all(
+    values: bytes, *, current_scale: float = DEFAULT_CURRENT_SCALE
+) -> InputData:
     """Parse a combined ReadInputAll payload (>=240 bytes, e.g. 254B protocol 5)."""
-    if len(values) < 240:
+    if len(values) < INPUT_ALL_MIN_BYTES:
         raise LuxPowerProtocolError(
-            f"ReadInputAll requires at least 240 bytes, got {len(values)}"
+            f"ReadInputAll requires at least {INPUT_ALL_MIN_BYTES} bytes, "
+            f"got {len(values)}"
         )
 
-    bank1 = InputBank1.from_bytes(values[0:80])
-    bank2 = InputBank2.from_bytes(values[80:160])
-    bank3 = InputBank3.from_bytes(values[160:240], current_scale=current_scale)
-    bank4 = InputBank4.from_bytes(values[240:]) if len(values) >= 254 else None
+    bank1_end = BANK_BYTE_LEN
+    bank2_end = 2 * BANK_BYTE_LEN
+    bank3_end = 3 * BANK_BYTE_LEN
+    bank1 = InputBank1.from_bytes(values[0:bank1_end])
+    bank2 = InputBank2.from_bytes(values[bank1_end:bank2_end])
+    bank3 = InputBank3.from_bytes(
+        values[bank2_end:bank3_end], current_scale=current_scale
+    )
+    bank4 = (
+        InputBank4.from_bytes(values[bank3_end:])
+        if len(values) >= INPUT_ALL_WITH_GEN_BYTES
+        else None
+    )
     return InputData.from_banks(bank1, bank2, bank3, bank4)
 
 
@@ -711,16 +773,24 @@ class TimeSlot:
     end_minute: int
 
     def __post_init__(self) -> None:
-        if not (0 <= self.start_hour <= 23 and 0 <= self.end_hour <= 23):
-            raise ValueError("Hour must be between 0 and 23")
-        if not (0 <= self.start_minute <= 59 and 0 <= self.end_minute <= 59):
-            raise ValueError("Minute must be between 0 and 59")
+        if not (
+            MIN_HOUR <= self.start_hour <= MAX_HOUR
+            and MIN_HOUR <= self.end_hour <= MAX_HOUR
+        ):
+            raise ValueError(f"Hour must be between {MIN_HOUR} and {MAX_HOUR}")
+        if not (
+            MIN_MINUTE <= self.start_minute <= MAX_MINUTE
+            and MIN_MINUTE <= self.end_minute <= MAX_MINUTE
+        ):
+            raise ValueError(f"Minute must be between {MIN_MINUTE} and {MAX_MINUTE}")
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "TimeSlot":
         """Decode a 4-byte ``[sh, sm, eh, em]`` payload."""
-        if len(data) != 4:
-            raise LuxPowerProtocolError(f"TimeSlot requires 4 bytes, got {len(data)}")
+        if len(data) != TIME_SLOT_BYTE_LEN:
+            raise LuxPowerProtocolError(
+                f"TimeSlot requires {TIME_SLOT_BYTE_LEN} bytes, got {len(data)}"
+            )
         return cls(
             start_hour=data[0],
             start_minute=data[1],
@@ -785,12 +855,12 @@ class HoldingState:
 
     def register_21_flags(self) -> Register21Flags | None:
         """Return decoded flags for holding register 21, if cached."""
-        value = self.registers.get(21)
+        value = self.registers.get(HoldRegister.FUNC_ENABLE_1)
         return Register21Flags.from_u16(value) if value is not None else None
 
     def register_110_flags(self) -> Register110Flags | None:
         """Return decoded flags for holding register 110, if cached."""
-        value = self.registers.get(110)
+        value = self.registers.get(HoldRegister.FUNC_ENABLE_2)
         return Register110Flags.from_u16(value) if value is not None else None
 
     def get_time_slot(self, slot_type: TimeSlotType, slot: int) -> TimeSlot | None:
