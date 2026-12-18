@@ -5,6 +5,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime
 import inspect
+import logging
 import socket
 import struct
 from typing import Any
@@ -47,10 +48,10 @@ from pyluxpower.registers import HoldingState, InputAccumulator, InputData, Time
 type _PendingKey = tuple[type[Packet], str, DeviceFunction | None, int]
 type _Callback[T] = Callable[[T], Any]
 
+_LOGGER = logging.getLogger(__name__)
 
-async def _invoke_callback[T](callback: _Callback[T] | None, arg: T) -> None:
-    if callback is None:
-        return
+
+async def _invoke_callback[T](callback: _Callback[T], arg: T) -> None:
     result = callback(arg)
     if inspect.isawaitable(result):
         await result
@@ -113,6 +114,10 @@ class LuxPowerClient:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._reader_task: asyncio.Task[None] | None = None
+        self._callback_queue: asyncio.Queue[tuple[_Callback[Any], Any] | None] = (
+            asyncio.Queue()
+        )
+        self._callback_task: asyncio.Task[None] | None = None
         self._decoder = PacketDecoder()
         self._accumulator = InputAccumulator(
             required_banks=self._model.capabilities.input_banks
@@ -177,6 +182,10 @@ class LuxPowerClient:
 
         self._reader = reader
         self._writer = writer
+        self._callback_queue = asyncio.Queue()
+        self._callback_task = asyncio.create_task(
+            self._callback_loop(self._callback_queue)
+        )
         self._reader_task = asyncio.create_task(self._reader_loop())
 
     async def disconnect(self) -> None:
@@ -189,8 +198,36 @@ class LuxPowerClient:
             with suppress(asyncio.CancelledError):
                 await task
 
+        cb_task = self._callback_task
+        self._callback_task = None
+        if (
+            cb_task is not None
+            and not cb_task.done()
+            and cb_task is not asyncio.current_task()
+        ):
+            cb_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cb_task
+
         await self._close_transport()
         self._fail_pending(LuxPowerConnectionError("Disconnected"))
+
+    def _enqueue_callback[T](self, callback: _Callback[T] | None, arg: T) -> None:
+        if callback is not None:
+            self._callback_queue.put_nowait((callback, arg))
+
+    async def _callback_loop(
+        self, queue: asyncio.Queue[tuple[_Callback[Any], Any] | None]
+    ) -> None:
+        while True:
+            item = await queue.get()
+            if item is None:
+                return
+            callback, arg = item
+            try:
+                await _invoke_callback(callback, arg)
+            except Exception:
+                _LOGGER.exception("Unhandled exception in LuxPowerClient callback")
 
     async def _close_transport(self) -> None:
         writer = self._writer
@@ -246,7 +283,8 @@ class LuxPowerClient:
             await self._close_transport()
 
         if not self._closing:
-            await _invoke_callback(self._on_disconnect, disconnect_error)
+            self._enqueue_callback(self._on_disconnect, disconnect_error)
+            self._callback_queue.put_nowait(None)
 
     async def _handle_packet(self, packet: Packet) -> None:
         if isinstance(packet, HeartbeatPacket):
@@ -259,14 +297,14 @@ class LuxPowerClient:
                 merged = self._accumulator.update(decoded)
                 if merged is not None:
                     self._inputs = merged
-                    await _invoke_callback(self._on_input_data, merged)
+                    self._enqueue_callback(self._on_input_data, merged)
             elif packet.device_function in (
                 DeviceFunction.READ_HOLD,
                 DeviceFunction.WRITE_SINGLE,
             ):
                 pairs = dict(packet.pairs())
                 self._holdings.update(pairs)
-                await _invoke_callback(self._on_holding_update, pairs)
+                self._enqueue_callback(self._on_holding_update, pairs)
 
         if self._pending is not None:
             expected_key, future = self._pending

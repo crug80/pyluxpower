@@ -572,3 +572,49 @@ async def test_client_concurrent_compound_commands() -> None:
         await client.write_holding_multi(100, struct.pack("<HH", 111, 222))
         assert srv.holdings[100] == 111
         assert srv.holdings[101] == 222
+
+
+async def test_client_async_callbacks_decoupled_and_isolated() -> None:
+    """Async callbacks can invoke client commands and exceptions stay isolated."""
+    callback_done = asyncio.Event()
+    order: list[str] = []
+    holding_from_cb: dict[int, int] = {}
+    should_fail = True
+
+    async with FakeInverterServer() as srv:
+        srv.holdings[21] = 0x0081
+
+        async def on_input(data: InputData) -> None:
+            nonlocal should_fail
+            if should_fail:
+                should_fail = False
+                order.append("input_error")
+                raise RuntimeError("boom in user callback")
+            order.append(f"input_ok:{data.soc}")
+            holding_from_cb.update(await client.read_holding(21))
+            callback_done.set()
+
+        def on_holding(updates: dict[int, int]) -> None:
+            order.append(f"holding:{sorted(updates.keys())}")
+
+        async with LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            model="lxp_6k_hybrid",
+            read_timeout=0,
+            on_input_data=on_input,
+            on_holding_update=on_holding,
+        ) as client:
+            # First poll triggers RuntimeError in callback; connection must stay alive
+            await client.poll_inputs()
+            assert client.connected is True
+
+            # Second poll triggers async callback calling read_holding(21)
+            await client.poll_inputs()
+            await asyncio.wait_for(callback_done.wait(), timeout=2.0)
+
+            assert client.connected is True
+            assert holding_from_cb == {21: 0x0081}
+            assert order == ["input_error", "input_ok:75", "holding:[21]"]
