@@ -675,11 +675,19 @@ class InputAccumulator:
         self._bank3: InputBank3 | None = None
         self._bank4: InputBank4 | None = None
 
+    def reset(self) -> None:
+        """Clear partial bank state for the current collection cycle."""
+        self._bank1 = None
+        self._bank2 = None
+        self._bank3 = None
+        self._bank4 = None
+
     def update(
         self, chunk: InputBank1 | InputBank2 | InputBank3 | InputBank4 | InputData
     ) -> InputData | None:
         """Store a decoded bank/snapshot and return ``InputData`` once complete."""
         if isinstance(chunk, InputData):
+            self.reset()
             return chunk
         if isinstance(chunk, InputBank1):
             self._bank1 = chunk
@@ -690,7 +698,10 @@ class InputAccumulator:
         else:
             self._bank4 = chunk
 
-        return self.build()
+        snapshot = self.build()
+        if snapshot is not None:
+            self.reset()
+        return snapshot
 
     def build(self) -> InputData | None:
         """Return merged ``InputData`` if all required banks are populated."""

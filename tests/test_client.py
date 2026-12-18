@@ -231,6 +231,10 @@ async def test_client_poll_and_commands_lxp6k() -> None:
             assert client.inputs == inputs
             assert len(received_inputs) == 1
 
+            # Second full poll emits exactly one additional callback (not 3)
+            await client.poll_inputs()
+            assert len(received_inputs) == 2
+
             holdings = await client.read_all_holdings()
             assert client.holdings is holdings
             assert holdings.get(21) == 0
