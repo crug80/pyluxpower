@@ -506,3 +506,65 @@ async def test_client_errors_timeouts_and_disconnects() -> None:
         await asyncio.wait_for(disc_done.wait(), timeout=1.0)
         assert isinstance(disc_events[0], LuxPowerProtocolError)
         await client.disconnect()
+
+
+async def test_client_concurrent_compound_commands() -> None:
+    """Compound commands execute atomically without interleaving."""
+    async with (
+        FakeInverterServer() as srv,
+        LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            read_timeout=0,
+        ) as client,
+    ):
+        # 1. Concurrent bitmask read-modify-write on register 21 must not lose updates
+        await asyncio.gather(client.set_ac_charge(True), client.set_eps(True))
+        assert srv.holdings[21] == 0x0081
+        bit_ops = [
+            pkt.device_function
+            for pkt in srv.received_packets
+            if isinstance(pkt, TranslatedDataPacket)
+        ]
+        assert bit_ops == [
+            DeviceFunction.READ_HOLD,
+            DeviceFunction.WRITE_SINGLE,
+            DeviceFunction.READ_HOLD,
+            DeviceFunction.WRITE_SINGLE,
+        ]
+
+        # 2. Concurrent set_time_slot calls must not interleave start/end writes
+        srv.received_packets.clear()
+        slot_a = TimeSlot(1, 0, 5, 0)
+        slot_b = TimeSlot(14, 30, 18, 45)
+        await asyncio.gather(
+            client.set_time_slot(TimeSlotType.AC_CHARGE, 1, slot_a),
+            client.set_time_slot(TimeSlotType.AC_CHARGE, 1, slot_b),
+        )
+        write_regs = [
+            pkt.register
+            for pkt in srv.received_packets
+            if isinstance(pkt, TranslatedDataPacket)
+        ]
+        assert write_regs == [68, 69, 68, 69]
+        assert await client.read_time_slot(TimeSlotType.AC_CHARGE, 1) in {
+            slot_a,
+            slot_b,
+        }
+
+        # 3. Concurrent sync_time calls perform exactly one WRITE_MULTI
+        srv.received_packets.clear()
+        target = datetime(2026, 12, 18, 12, 0, 0)
+        results = await asyncio.gather(
+            client.sync_time(target),
+            client.sync_time(target),
+        )
+        assert sorted(results) == [False, True]
+        assert await client.read_time() == target
+
+        # 4. Direct write_holding_multi keeps full public API coverage
+        await client.write_holding_multi(100, struct.pack("<HH", 111, 222))
+        assert srv.holdings[100] == 111
+        assert srv.holdings[101] == 222

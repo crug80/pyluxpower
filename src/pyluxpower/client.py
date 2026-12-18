@@ -272,25 +272,28 @@ class LuxPowerClient:
             if not future.done() and _reply_key(packet) == expected_key:
                 future.set_result(packet)
 
+    async def _send_and_wait_unlocked(self, packet: Packet) -> Packet:
+        if not self.connected or self._writer is None:
+            raise LuxPowerConnectionError("Client is not connected")
+
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Packet] = loop.create_future()
+        self._pending = (_reply_key(packet), future)
+        try:
+            self._writer.write(build_frame(packet))
+            await self._writer.drain()
+            try:
+                return await asyncio.wait_for(future, timeout=self._command_timeout)
+            except TimeoutError as err:
+                raise LuxPowerTimeoutError(
+                    f"Timed out waiting for reply to {type(packet).__name__}"
+                ) from err
+        finally:
+            self._pending = None
+
     async def _send_and_wait(self, packet: Packet) -> Packet:
         async with self._command_lock:
-            if not self.connected or self._writer is None:
-                raise LuxPowerConnectionError("Client is not connected")
-
-            loop = asyncio.get_running_loop()
-            future: asyncio.Future[Packet] = loop.create_future()
-            self._pending = (_reply_key(packet), future)
-            try:
-                self._writer.write(build_frame(packet))
-                await self._writer.drain()
-                try:
-                    return await asyncio.wait_for(future, timeout=self._command_timeout)
-                except TimeoutError as err:
-                    raise LuxPowerTimeoutError(
-                        f"Timed out waiting for reply to {type(packet).__name__}"
-                    ) from err
-            finally:
-                self._pending = None
+            return await self._send_and_wait_unlocked(packet)
 
     async def read_input_bank(
         self, register: int, count: int = BANK_REGISTER_COUNT
@@ -314,20 +317,26 @@ class LuxPowerClient:
         assert self._inputs is not None
         return self._inputs
 
-    async def read_holding(
-        self, register: int | HoldRegister, count: int = 1
+    async def _read_holding_unlocked(
+        self, register: int, count: int = 1
     ) -> dict[int, int]:
-        """Read ``count`` holding registers starting at ``register``."""
         packet = TranslatedDataPacket(
             datalog=self._datalog,
             device_function=DeviceFunction.READ_HOLD,
             inverter=self._serial,
-            register=int(register),
+            register=register,
             values=struct.pack("<H", count),
         )
-        reply = await self._send_and_wait(packet)
+        reply = await self._send_and_wait_unlocked(packet)
         assert isinstance(reply, TranslatedDataPacket)
         return dict(reply.pairs())
+
+    async def read_holding(
+        self, register: int | HoldRegister, count: int = 1
+    ) -> dict[int, int]:
+        """Read ``count`` holding registers starting at ``register``."""
+        async with self._command_lock:
+            return await self._read_holding_unlocked(int(register), count)
 
     async def read_all_holdings(self) -> HoldingState:
         """Read all holding register banks for the configured model."""
@@ -335,47 +344,56 @@ class LuxPowerClient:
             await self.read_holding(start_reg, count)
         return self._holdings
 
-    async def write_holding(self, register: int | HoldRegister, value: int) -> int:
-        """Write a single holding register and verify the echoed value."""
-        reg = int(register)
+    async def _write_holding_unlocked(self, register: int, value: int) -> int:
         packet = TranslatedDataPacket(
             datalog=self._datalog,
             device_function=DeviceFunction.WRITE_SINGLE,
             inverter=self._serial,
-            register=reg,
+            register=register,
             values=struct.pack("<H", value),
         )
-        reply = await self._send_and_wait(packet)
+        reply = await self._send_and_wait_unlocked(packet)
         assert isinstance(reply, TranslatedDataPacket)
         echoed = reply.first_u16()
         if echoed != value:
             raise LuxPowerCommandError(
-                f"Failed to set holding register {reg}: got {echoed}, expected {value}"
+                f"Failed to set holding register {register}: "
+                f"got {echoed}, expected {value}"
             )
         return echoed
+
+    async def write_holding(self, register: int | HoldRegister, value: int) -> int:
+        """Write a single holding register and verify the echoed value."""
+        async with self._command_lock:
+            return await self._write_holding_unlocked(int(register), value)
+
+    async def _write_holding_multi_unlocked(self, register: int, values: bytes) -> None:
+        packet = TranslatedDataPacket(
+            datalog=self._datalog,
+            device_function=DeviceFunction.WRITE_MULTI,
+            inverter=self._serial,
+            register=register,
+            values=values,
+        )
+        await self._send_and_wait_unlocked(packet)
 
     async def write_holding_multi(
         self, register: int | HoldRegister, values: bytes
     ) -> None:
         """Write multiple consecutive holding registers via ``WRITE_MULTI``."""
-        packet = TranslatedDataPacket(
-            datalog=self._datalog,
-            device_function=DeviceFunction.WRITE_MULTI,
-            inverter=self._serial,
-            register=int(register),
-            values=values,
-        )
-        await self._send_and_wait(packet)
+        async with self._command_lock:
+            await self._write_holding_multi_unlocked(int(register), values)
 
     async def update_holding_bit(
         self, register: int | HoldRegister, bit: int, enable: bool
     ) -> int:
         """Read-modify-write a single bit in a holding bitmask register."""
         reg = int(register)
-        current_map = await self.read_holding(reg, 1)
-        current = current_map[reg]
-        new_value = (current | bit) if enable else (current & ~bit)
-        return await self.write_holding(reg, new_value)
+        async with self._command_lock:
+            current_map = await self._read_holding_unlocked(reg, 1)
+            current = current_map[reg]
+            new_value = (current | bit) if enable else (current & ~bit)
+            return await self._write_holding_unlocked(reg, new_value)
 
     async def set_ac_charge(self, enable: bool) -> int:
         """Enable or disable AC Charge in holding register 21."""
@@ -431,8 +449,9 @@ class LuxPowerClient:
             raise ValueError(f"Invalid time slot {slot} for {slot_type}")
         base_reg = TIME_SLOT_REGISTERS[key]
         start_val, end_val = time_slot.to_registers()
-        await self.write_holding(base_reg, start_val)
-        await self.write_holding(base_reg + 1, end_val)
+        async with self._command_lock:
+            await self._write_holding_unlocked(base_reg, start_val)
+            await self._write_holding_unlocked(base_reg + 1, end_val)
         return time_slot
 
     async def read_param(self, register: int) -> dict[int, int]:
@@ -456,10 +475,9 @@ class LuxPowerClient:
                 f"Failed to set param register {register}: reply={reply.first_u16()}"
             )
 
-    async def read_time(self) -> datetime:
-        """Read the inverter RTC clock from holding registers 12..14."""
-        regs = await self.read_holding(
-            HoldRegister.TIME_YEAR_MONTH, TIME_REGISTER_COUNT
+    async def _read_time_unlocked(self) -> datetime:
+        regs = await self._read_holding_unlocked(
+            int(HoldRegister.TIME_YEAR_MONTH), TIME_REGISTER_COUNT
         )
         raw = struct.pack(
             "<HHH",
@@ -476,6 +494,11 @@ class LuxPowerClient:
             second=raw[5],
         )
 
+    async def read_time(self) -> datetime:
+        """Read the inverter RTC clock from holding registers 12..14."""
+        async with self._command_lock:
+            return await self._read_time_unlocked()
+
     async def sync_time(
         self,
         now: datetime | None = None,
@@ -484,19 +507,22 @@ class LuxPowerClient:
     ) -> bool:
         """Synchronize inverter clock if drift exceeds ``drift_threshold_seconds``."""
         target = (now if now is not None else datetime.now()).replace(tzinfo=None)
-        inverter_dt = await self.read_time()
-        if abs((inverter_dt - target).total_seconds()) <= drift_threshold_seconds:
-            return False
+        async with self._command_lock:
+            inverter_dt = await self._read_time_unlocked()
+            if abs((inverter_dt - target).total_seconds()) <= drift_threshold_seconds:
+                return False
 
-        payload = bytes(
-            (
-                target.year - TIME_YEAR_EPOCH,
-                target.month,
-                target.day,
-                target.hour,
-                target.minute,
-                target.second,
+            payload = bytes(
+                (
+                    target.year - TIME_YEAR_EPOCH,
+                    target.month,
+                    target.day,
+                    target.hour,
+                    target.minute,
+                    target.second,
+                )
             )
-        )
-        await self.write_holding_multi(HoldRegister.TIME_YEAR_MONTH, payload)
-        return True
+            await self._write_holding_multi_unlocked(
+                int(HoldRegister.TIME_YEAR_MONTH), payload
+            )
+            return True
