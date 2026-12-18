@@ -5,6 +5,7 @@ import struct
 import pytest
 
 from pyluxpower.const import (
+    HoldRegister,
     TimeSlotType,
     decode_active_faults,
     decode_active_warnings,
@@ -617,7 +618,13 @@ def test_bitflags_timeslot_and_holding_state() -> None:
     f110 = Register110Flags.from_u16(0b101)
     assert f110.ub_pv_grid_off_en is True
     assert f110.ub_run_without_grid is False
+    assert f110.fast_zero_export_en is False
     assert f110.ub_micro_grid_en is True
+    assert Register110Flags.from_u16(0b010).fast_zero_export_en is True
+
+    assert int(HoldRegister.FEED_IN_GRID_POWER_PERCENT) == 103
+    assert int(HoldRegister.AC_CHARGE_START_BATTERY_VOLTAGE) == 158
+    assert int(HoldRegister.AC_CHARGE_END_BATTERY_VOLTAGE) == 159
 
     slot = TimeSlot.from_str("01:30-05:45")
     assert slot.format() == "01:30-05:45"
