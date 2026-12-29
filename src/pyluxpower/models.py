@@ -12,6 +12,7 @@ from pyluxpower.const import (
     INPUT_BANK_2_START,
     INPUT_BANK_3_START,
     INPUT_BANK_4_START,
+    OPTIONAL_HOLDING_BANK_STARTS,
     DeviceFunction,
 )
 from pyluxpower.exceptions import LuxPowerProtocolError
@@ -45,6 +46,7 @@ class InverterCapabilities:
     max_power_w: int | None
     input_banks: tuple[int, ...]
     holding_banks: tuple[int, ...]
+    optional_holding_banks: tuple[int, ...] = ()
     current_scale: float = DEFAULT_CURRENT_SCALE
 
 
@@ -107,6 +109,7 @@ class LXP6KHybridModel(BaseInverterModel):
         max_power_w=6000,
         input_banks=(1, 2, 3),
         holding_banks=HOLDING_BANK_STARTS,
+        optional_holding_banks=OPTIONAL_HOLDING_BANK_STARTS,
         current_scale=DEFAULT_CURRENT_SCALE,
     )
 
@@ -125,6 +128,7 @@ class GenericLXPModel(BaseInverterModel):
         max_power_w=None,
         input_banks=(1, 2, 3, 4),
         holding_banks=HOLDING_BANK_STARTS,
+        optional_holding_banks=OPTIONAL_HOLDING_BANK_STARTS,
         current_scale=DEFAULT_CURRENT_SCALE,
     )
 

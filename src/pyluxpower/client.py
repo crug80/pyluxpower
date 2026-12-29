@@ -22,6 +22,7 @@ from pyluxpower.const import (
     TIME_SLOT_REGISTER_COUNT,
     TIME_SLOT_REGISTERS,
     TIME_YEAR_EPOCH,
+    UNSUPPORTED_BANK_FAILURE_THRESHOLD,
     DeviceFunction,
     HoldRegister,
     Register21Bit,
@@ -139,6 +140,8 @@ class LuxPowerClient:
         )
         self._inputs: InputData | None = None
         self._holdings = HoldingState()
+        self._supported_holding_banks: set[int] = set()
+        self._optional_bank_failures: dict[int, int] = {}
         self._unsupported_holding_banks: set[int] = set()
         self._lifecycle_lock = asyncio.Lock()
         self._command_lock = asyncio.Lock()
@@ -188,6 +191,8 @@ class LuxPowerClient:
             self._accumulator.reset()
             self._inputs = None
             self._holdings = HoldingState()
+            self._supported_holding_banks.clear()
+            self._optional_bank_failures.clear()
             self._unsupported_holding_banks.clear()
             timeout = self._connect_timeout if self._connect_timeout > 0 else None
             try:
@@ -454,29 +459,36 @@ class LuxPowerClient:
 
     async def read_all_holdings(self) -> HoldingState:
         """Read all holding register banks for the configured model."""
-        succeeded = 0
-        last_error: LuxPowerCommandError | None = None
+        optional_banks = self._model.capabilities.optional_holding_banks
         for start_reg, count in self._model.holding_bank_ranges():
             if start_reg in self._unsupported_holding_banks:
                 continue
             try:
                 await self.read_holding(start_reg, count)
             except LuxPowerCommandError as err:
+                if (
+                    start_reg not in optional_banks
+                    or start_reg in self._supported_holding_banks
+                ):
+                    raise
+                failures = self._optional_bank_failures.get(start_reg, 0) + 1
+                self._optional_bank_failures[start_reg] = failures
+                if failures >= UNSUPPORTED_BANK_FAILURE_THRESHOLD:
+                    self._unsupported_holding_banks.add(start_reg)
                 _LOGGER.debug(
-                    "Skipping unsupported holding bank %d..%d for inverter %s: %s",
+                    "Optional holding bank %d..%d rejected for inverter %s "
+                    "(attempt %d/%d): %s",
                     start_reg,
                     start_reg + count - 1,
                     self._serial,
+                    failures,
+                    UNSUPPORTED_BANK_FAILURE_THRESHOLD,
                     err,
                 )
-                self._unsupported_holding_banks.add(start_reg)
-                last_error = err
             else:
-                succeeded += 1
+                self._supported_holding_banks.add(start_reg)
+                self._optional_bank_failures.pop(start_reg, None)
 
-        if succeeded == 0 and last_error is not None:
-            self._unsupported_holding_banks.clear()
-            raise last_error
         return self._holdings
 
     async def _write_holding_unlocked(self, register: int, value: int) -> int:
