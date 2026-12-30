@@ -286,7 +286,8 @@ class LuxPowerClient:
     async def _callback_loop(
         self, queue: asyncio.Queue[tuple[_Callback[Any], Any] | None]
     ) -> None:
-        while True:
+        current = asyncio.current_task()
+        while self._callback_task is current:
             item = await queue.get()
             if item is None:
                 return
