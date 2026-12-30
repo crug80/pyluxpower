@@ -1093,3 +1093,62 @@ async def test_client_read_all_holdings_optional_and_transient_errors() -> None:
         assert requested_banks == [0]
         assert client._unsupported_holding_banks == set()
         await client.disconnect()
+
+
+async def test_client_ignores_unmatched_device_errors_in_same_chunk() -> None:
+    """Device errors for other inverters/functions/registers never fail requests."""
+    other_serial = "9999999999"
+
+    async def server_with_interleaved_errors(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        decoder = PacketDecoder()
+        while chunk := await reader.read(4096):
+            for pkt in decoder.feed(chunk):
+                if (
+                    isinstance(pkt, TranslatedDataPacket)
+                    and pkt.device_function == DeviceFunction.READ_HOLD
+                ):
+                    count = pkt.first_u16()
+                    if count == 1 and pkt.register == 21:
+                        # Send 3 unmatched errors + the valid reply in ONE TCP chunk
+                        combined = (
+                            make_inverter_error_reply(134, 66, serial=other_serial)
+                            + make_inverter_error_reply(134, 66, serial=SERIAL)
+                            + make_inverter_error_reply(131, 200, serial=SERIAL)
+                            + make_inverter_td_reply(
+                                DeviceFunction.READ_HOLD, 21, struct.pack("<H", 42)
+                            )
+                        )
+                        writer.write(combined)
+                    else:
+                        # Interleave foreign WRITE_SINGLE_ERROR before each bank reply
+                        writer.write(
+                            make_inverter_error_reply(134, 66, serial=other_serial)
+                            + make_inverter_td_reply(
+                                DeviceFunction.READ_HOLD,
+                                pkt.register,
+                                b"\x00\x00" * count,
+                            )
+                        )
+                    await writer.drain()
+        writer.close()
+
+    async with (
+        FakeInverterServer(server_with_interleaved_errors) as srv,
+        LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            model="lxp_6k_hybrid",
+            read_timeout=0,
+        ) as client,
+    ):
+        assert await client.read_holding(21) == {21: 42}
+        assert client.connected is True
+
+        # Foreign errors interleaved during read_all_holdings never skip bank 200
+        holdings = await client.read_all_holdings()
+        assert holdings.get(200) == 0
+        assert client._unsupported_holding_banks == set()

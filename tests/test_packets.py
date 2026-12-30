@@ -2,12 +2,13 @@
 
 import pytest
 
-from pyluxpower.const import DeviceFunction
-from pyluxpower.exceptions import LuxPowerCommandError, LuxPowerProtocolError
+from pyluxpower.const import DeviceErrorFunction, DeviceFunction
+from pyluxpower.exceptions import LuxPowerProtocolError
 from pyluxpower.packets import (
     HeartbeatPacket,
     PacketDecoder,
     ReadParamPacket,
+    TranslatedDataErrorPacket,
     TranslatedDataPacket,
     WriteParamPacket,
     build_frame,
@@ -1056,8 +1057,15 @@ def test_parse_frame_error_cases() -> None:
         + err_inner
         + crc16_modbus_bytes(err_inner)
     )
-    with pytest.raises(LuxPowerCommandError, match="WRITE_SINGLE_ERROR"):
-        parse_frame(err_frame)
+    parsed_err = parse_frame(err_frame)
+    assert parsed_err == TranslatedDataErrorPacket(
+        datalog="2" * 10,
+        error_function=DeviceErrorFunction.WRITE_SINGLE_ERROR,
+        inverter="5" * 10,
+        register=66,
+        error_code=3,
+    )
+    assert build_frame(parsed_err) == err_frame
 
     # Unknown DeviceFunction (99)
     unk_inner = bytes([1, 99]) + b"5" * 10 + bytes([66, 0, 3, 0])
