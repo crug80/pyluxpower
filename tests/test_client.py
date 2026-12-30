@@ -1152,3 +1152,82 @@ async def test_client_ignores_unmatched_device_errors_in_same_chunk() -> None:
         holdings = await client.read_all_holdings()
         assert holdings.get(200) == 0
         assert client._unsupported_holding_banks == set()
+
+
+async def test_client_wraps_tcp_oserror_in_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OSError from writer.drain() or reader.read() becomes LuxPowerConnectionError."""
+    # 1. writer.drain() raising ConnectionResetError
+    async with (
+        FakeInverterServer() as srv,
+        LuxPowerClient("127.0.0.1", DATALOG, SERIAL, port=srv.port) as client,
+    ):
+        assert client._writer is not None
+
+        async def _reset_drain() -> None:
+            raise ConnectionResetError("peer reset")
+
+        monkeypatch.setattr(client._writer, "drain", _reset_drain)
+        with pytest.raises(LuxPowerConnectionError, match="peer reset") as exc_info:
+            await client.read_holding(21)
+        assert isinstance(exc_info.value.__cause__, ConnectionResetError)
+
+    # 2. reader.read() raising ConnectionResetError fails pending cmd & on_disconnect
+    disconnects: list[Exception | None] = []
+    disconnected = asyncio.Event()
+
+    def _on_disconnect(exc: Exception | None) -> None:
+        disconnects.append(exc)
+        disconnected.set()
+
+    async def _silent_server(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.read(4096)
+        await disconnected.wait()
+        writer.close()
+
+    async with FakeInverterServer(_silent_server) as srv:
+        client = LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            read_timeout=0,
+            on_disconnect=_on_disconnect,
+        )
+        await client.connect()
+        assert client._reader is not None
+
+        read_ready = asyncio.Event()
+
+        async def _failing_read(_n: int = -1) -> bytes:
+            await read_ready.wait()
+            raise ConnectionResetError("socket reset")
+
+        # Cancel initial reader loop and swap reader.read so error fires mid-command
+        assert client._reader_task is not None
+        client._closing = True
+        client._reader_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await client._reader_task
+        client._closing = False
+        monkeypatch.setattr(client._reader, "read", _failing_read)
+        client._reader_task = asyncio.create_task(client._reader_loop())
+
+        async def _trigger_reset() -> None:
+            await asyncio.sleep(0)
+            read_ready.set()
+
+        trigger_task = asyncio.create_task(_trigger_reset())
+        with pytest.raises(LuxPowerConnectionError, match="socket reset") as exc_info:
+            await client.read_holding(21)
+        await trigger_task
+        assert isinstance(exc_info.value.__cause__, ConnectionResetError)
+
+        await asyncio.wait_for(disconnected.wait(), timeout=1.0)
+        assert len(disconnects) == 1
+        assert isinstance(disconnects[0], LuxPowerConnectionError)
+        assert isinstance(disconnects[0].__cause__, ConnectionResetError)
+        await client.disconnect()
