@@ -316,18 +316,23 @@ class LuxPowerClient:
         try:
             while True:
                 assert self._reader is not None
-                if self._read_timeout > 0:
-                    try:
-                        chunk = await asyncio.wait_for(
-                            self._reader.read(READ_CHUNK_SIZE),
-                            timeout=self._read_timeout,
-                        )
-                    except TimeoutError as err:
-                        raise LuxPowerTimeoutError(
-                            f"No data received for {self._read_timeout} seconds"
-                        ) from err
-                else:
-                    chunk = await self._reader.read(READ_CHUNK_SIZE)
+                try:
+                    if self._read_timeout > 0:
+                        try:
+                            chunk = await asyncio.wait_for(
+                                self._reader.read(READ_CHUNK_SIZE),
+                                timeout=self._read_timeout,
+                            )
+                        except TimeoutError as err:
+                            raise LuxPowerTimeoutError(
+                                f"No data received for {self._read_timeout} seconds"
+                            ) from err
+                    else:
+                        chunk = await self._reader.read(READ_CHUNK_SIZE)
+                except OSError as err:
+                    raise LuxPowerConnectionError(
+                        f"TCP read failed from {self._host}:{self._port}: {err}"
+                    ) from err
 
                 if not chunk:
                     raise LuxPowerConnectionError("Connection closed by inverter")
@@ -366,8 +371,7 @@ class LuxPowerClient:
 
         if isinstance(packet, HeartbeatPacket):
             if self._heartbeats and self._writer is not None:
-                self._writer.write(build_frame(packet))
-                await self._writer.drain()
+                await self._write_frame(packet)
         elif isinstance(packet, TranslatedDataErrorPacket):
             if packet.inverter != self._serial:
                 _LOGGER.debug(
@@ -426,6 +430,17 @@ class LuxPowerClient:
         if pending_future is not None:
             pending_future.set_result(packet)
 
+    async def _write_frame(self, packet: Packet) -> None:
+        assert self._writer is not None
+        try:
+            self._writer.write(build_frame(packet))
+            await self._writer.drain()
+        except OSError as err:
+            raise LuxPowerConnectionError(
+                f"Failed to send {type(packet).__name__} to "
+                f"{self._host}:{self._port}: {err}"
+            ) from err
+
     async def _send_and_wait_unlocked(self, packet: Packet) -> Packet:
         if not self.connected or self._writer is None:
             raise LuxPowerConnectionError("Client is not connected")
@@ -434,8 +449,7 @@ class LuxPowerClient:
         future: asyncio.Future[Packet] = loop.create_future()
         self._pending = (packet, future)
         try:
-            self._writer.write(build_frame(packet))
-            await self._writer.drain()
+            await self._write_frame(packet)
             try:
                 return await asyncio.wait_for(future, timeout=self._command_timeout)
             except TimeoutError as err:
