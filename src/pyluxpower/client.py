@@ -372,14 +372,17 @@ class LuxPowerClient:
                         if merged is not None:
                             self._inputs = merged
                             self._enqueue_callback(self._on_input_data, merged)
-            elif packet.device_function in (
-                DeviceFunction.READ_HOLD,
-                DeviceFunction.WRITE_SINGLE,
+            elif (
+                packet.device_function
+                in (
+                    DeviceFunction.READ_HOLD,
+                    DeviceFunction.WRITE_SINGLE,
+                )
+                and pending_future is None
             ):
                 pairs = dict(packet.pairs())
                 self._holdings.update(pairs)
-                if pending_future is None:
-                    self._enqueue_callback(self._on_holding_update, pairs)
+                self._enqueue_callback(self._on_holding_update, pairs)
 
         if pending_future is not None:
             pending_future.set_result(packet)
@@ -448,7 +451,9 @@ class LuxPowerClient:
         )
         reply = await self._send_and_wait_unlocked(packet)
         assert isinstance(reply, TranslatedDataPacket)
-        return dict(reply.pairs())
+        pairs = dict(reply.pairs())
+        self._holdings.update(pairs)
+        return pairs
 
     async def read_holding(
         self, register: int | HoldRegister, count: int = 1
@@ -505,10 +510,12 @@ class LuxPowerClient:
         assert isinstance(reply, TranslatedDataPacket)
         echoed = reply.first_u16()
         if echoed != value:
+            self._holdings.registers.pop(register, None)
             raise LuxPowerCommandError(
                 f"Failed to set holding register {register}: "
                 f"got {echoed}, expected {value}"
             )
+        self._holdings.update({register: echoed})
         return echoed
 
     async def write_holding(self, register: int | HoldRegister, value: int) -> int:
@@ -532,6 +539,8 @@ class LuxPowerClient:
         assert isinstance(reply, TranslatedDataPacket)
         written = reply.first_u16()
         if written != expected_count:
+            for reg in range(register, register + expected_count):
+                self._holdings.registers.pop(reg, None)
             raise LuxPowerCommandError(
                 f"Failed to write {expected_count} holding registers at {register}: "
                 f"inverter confirmed {written}"
