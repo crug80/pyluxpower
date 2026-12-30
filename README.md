@@ -60,4 +60,4 @@ uv run pytest
 MIT
 
 ## Credits
-The python code is based on the work done by Chris Elsworth and his https://github.com/celsworth/lxp-bridge 
+The library is based on the work done by Chris Elsworth and his https://github.com/celsworth/lxp-bridge 
