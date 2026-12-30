@@ -1,6 +1,6 @@
 # pyluxpower
 
-Async Python library for local TCP communication with LuxPower inverters (zero external runtime dependencies).
+Async Python library for local TCP communication with LuxPower inverters.
 
 ## Installation
 
@@ -58,3 +58,6 @@ uv run pytest
 ## License
 
 MIT
+
+## Credits
+The python code is based on the work done by Chris Elsworth and his https://github.com/celsworth/lxp-bridge 
