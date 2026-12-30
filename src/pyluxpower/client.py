@@ -23,6 +23,7 @@ from pyluxpower.const import (
     TIME_SLOT_REGISTERS,
     TIME_YEAR_EPOCH,
     UNSUPPORTED_BANK_FAILURE_THRESHOLD,
+    DeviceErrorFunction,
     DeviceFunction,
     HoldRegister,
     Register21Bit,
@@ -41,6 +42,7 @@ from pyluxpower.packets import (
     Packet,
     PacketDecoder,
     ReadParamPacket,
+    TranslatedDataErrorPacket,
     TranslatedDataPacket,
     WriteParamPacket,
     build_frame,
@@ -51,6 +53,13 @@ from pyluxpower.registers import HoldingState, InputAccumulator, InputData, Time
 type _Callback[T] = Callable[[T], Any]
 
 _LOGGER = logging.getLogger(__name__)
+
+_ERROR_FUNCTION_TO_DEVICE_FUNCTION: dict[DeviceErrorFunction, DeviceFunction] = {
+    DeviceErrorFunction.READ_HOLD_ERROR: DeviceFunction.READ_HOLD,
+    DeviceErrorFunction.READ_INPUT_ERROR: DeviceFunction.READ_INPUT,
+    DeviceErrorFunction.WRITE_SINGLE_ERROR: DeviceFunction.WRITE_SINGLE,
+    DeviceErrorFunction.WRITE_MULTI_ERROR: DeviceFunction.WRITE_MULTI,
+}
 
 
 def _validate_u16(value: int, name: str) -> None:
@@ -65,6 +74,16 @@ async def _invoke_callback[T](callback: _Callback[T], arg: T) -> None:
 
 
 def _matches_reply(request: Packet, reply: Packet) -> bool:
+    if isinstance(request, TranslatedDataPacket) and isinstance(
+        reply, TranslatedDataErrorPacket
+    ):
+        return (
+            request.datalog == reply.datalog
+            and request.inverter == reply.inverter
+            and _ERROR_FUNCTION_TO_DEVICE_FUNCTION[reply.error_function]
+            == request.device_function
+            and request.register == reply.register
+        )
     if type(request) is not type(reply) or request.datalog != reply.datalog:
         return False
     if isinstance(request, TranslatedDataPacket):
@@ -313,11 +332,7 @@ class LuxPowerClient:
                 if not chunk:
                     raise LuxPowerConnectionError("Connection closed by inverter")
 
-                try:
-                    packets = self._decoder.feed(chunk)
-                except LuxPowerCommandError as err:
-                    self._fail_pending(err)
-                    continue
+                packets = self._decoder.feed(chunk)
 
                 for packet in packets:
                     await self._handle_packet(packet)
@@ -353,6 +368,30 @@ class LuxPowerClient:
             if self._heartbeats and self._writer is not None:
                 self._writer.write(build_frame(packet))
                 await self._writer.drain()
+        elif isinstance(packet, TranslatedDataErrorPacket):
+            if packet.inverter != self._serial:
+                _LOGGER.debug(
+                    "Ignoring error packet for inverter %s (expected %s)",
+                    packet.inverter,
+                    self._serial,
+                )
+                return
+            if pending_future is not None:
+                pending_future.set_exception(
+                    LuxPowerCommandError(
+                        f"Inverter {packet.inverter} returned error function "
+                        f"{packet.error_function.name} ({int(packet.error_function)}) "
+                        f"for register {packet.register} (code {packet.error_code})"
+                    )
+                )
+            else:
+                _LOGGER.debug(
+                    "Ignoring unmatched error packet %s for register %d (code %d)",
+                    packet.error_function.name,
+                    packet.register,
+                    packet.error_code,
+                )
+            return
         elif isinstance(packet, TranslatedDataPacket):
             if packet.inverter != self._serial:
                 _LOGGER.debug(

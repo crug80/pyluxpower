@@ -13,6 +13,7 @@ from pyluxpower.const import (
     HEARTBEAT_BODY,
     HEARTBEAT_FRAME_LEN,
     PACKET_SOURCE_CLIENT,
+    PACKET_SOURCE_INVERTER,
     PROTOCOL_V1,
     PROTOCOL_V2,
     READ_PARAM_REQ_LEN,
@@ -29,7 +30,7 @@ from pyluxpower.const import (
     TcpFunction,
 )
 from pyluxpower.crc import crc16_modbus_bytes
-from pyluxpower.exceptions import LuxPowerCommandError, LuxPowerProtocolError
+from pyluxpower.exceptions import LuxPowerProtocolError
 
 
 def validate_serial(serial: str) -> bytes:
@@ -136,8 +137,23 @@ class WriteParamPacket:
         return int(struct.unpack_from("<H", self.values, 0)[0])
 
 
+@dataclass(frozen=True)
+class TranslatedDataErrorPacket:
+    """TranslatedData error frame returned by the inverter for a failed command."""
+
+    datalog: str
+    error_function: DeviceErrorFunction
+    inverter: str
+    register: int
+    error_code: int
+
+
 type Packet = (
-    HeartbeatPacket | TranslatedDataPacket | ReadParamPacket | WriteParamPacket
+    HeartbeatPacket
+    | TranslatedDataPacket
+    | TranslatedDataErrorPacket
+    | ReadParamPacket
+    | WriteParamPacket
 )
 
 
@@ -169,6 +185,18 @@ def build_frame(packet: Packet) -> bytes:
                 + struct.pack("<H", packet.register)
                 + packet.values
             )
+        body = (
+            struct.pack("<H", len(inner) + CRC_LEN) + inner + crc16_modbus_bytes(inner)
+        )
+    elif isinstance(packet, TranslatedDataErrorPacket):
+        inverter_bytes = validate_serial(packet.inverter)
+        protocol = PROTOCOL_V2
+        tcp_function = TcpFunction.TRANSLATED_DATA
+        inner = (
+            bytes((PACKET_SOURCE_INVERTER, int(packet.error_function)))
+            + inverter_bytes
+            + struct.pack("<HH", packet.register, packet.error_code)
+        )
         body = (
             struct.pack("<H", len(inner) + CRC_LEN) + inner + crc16_modbus_bytes(inner)
         )
@@ -239,7 +267,7 @@ def _parse_heartbeat(frame: bytes, datalog: str) -> HeartbeatPacket:
 
 def _parse_translated_data(
     frame: bytes, protocol: int, datalog: str
-) -> TranslatedDataPacket:
+) -> TranslatedDataPacket | TranslatedDataErrorPacket:
     if len(frame) < TRANSLATED_DATA_MIN_LEN:
         raise LuxPowerProtocolError("TranslatedData packet too short")
 
@@ -254,8 +282,15 @@ def _parse_translated_data(
     raw_func = payload[1]
     if raw_func in DeviceErrorFunction._value2member_map_:
         err_func = DeviceErrorFunction(raw_func)
-        raise LuxPowerCommandError(
-            f"Inverter returned error function {err_func.name} ({raw_func})"
+        inverter = _decode_serial(payload[2 : 2 + SERIAL_LENGTH])
+        register = struct.unpack_from("<H", payload, 12)[0]
+        error_code = int(struct.unpack_from("<H", payload, 14)[0])
+        return TranslatedDataErrorPacket(
+            datalog=datalog,
+            error_function=err_func,
+            inverter=inverter,
+            register=register,
+            error_code=error_code,
         )
 
     try:
