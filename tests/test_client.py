@@ -290,10 +290,17 @@ async def test_client_poll_and_commands_lxp6k() -> None:
             with pytest.raises(LuxPowerCommandError, match="Failed to set param"):
                 await client.write_param(7, 501)
 
-            # Write holding mismatch
+            # Write holding mismatch invalidates the register instead of caching 99
+            assert client.holdings.get(HoldRegister.AC_CHARGE_POWER_CMD) is not None
             srv.echo_override[66] = 99
             with pytest.raises(LuxPowerCommandError, match="Failed to set holding"):
                 await client.write_holding(HoldRegister.AC_CHARGE_POWER_CMD, 80)
+            assert client.holdings.get(HoldRegister.AC_CHARGE_POWER_CMD) is None
+
+            # Subsequent valid write on another register must not publish 99 for reg 66
+            await client.write_holding(HoldRegister.AC_CHARGE_SOC_LIMIT, 90)
+            assert client.holdings.get(HoldRegister.AC_CHARGE_SOC_LIMIT) == 90
+            assert client.holdings.get(HoldRegister.AC_CHARGE_POWER_CMD) is None
 
             # Time read and sync
             inv_dt = await client.read_time()
@@ -783,13 +790,17 @@ async def test_client_write_holding_multi_ack_and_cache() -> None:
         with pytest.raises(ValueError, match="non-empty even number of bytes"):
             await client.write_holding_multi(100, b"\x01\x02\x03")
 
-        # Partial/mismatched ack raises LuxPowerCommandError and keeps cache untouched
+        # Partial/mismatched ack raises LuxPowerCommandError and invalidates registers
         await client.read_time()
-        original_reg13 = client.holdings.get(HoldRegister.TIME_DAY_HOUR)
+        assert client.holdings.get(HoldRegister.TIME_YEAR_MONTH) is not None
+        assert client.holdings.get(HoldRegister.TIME_DAY_HOUR) is not None
+        assert client.holdings.get(HoldRegister.TIME_MINUTE_SECOND) is not None
         srv.write_multi_count_override = 1
         with pytest.raises(LuxPowerCommandError, match="inverter confirmed 1"):
             await client.sync_time(datetime(2026, 12, 18, 11, 0, 0))
-        assert client.holdings.get(HoldRegister.TIME_DAY_HOUR) == original_reg13
+        assert client.holdings.get(HoldRegister.TIME_YEAR_MONTH) is None
+        assert client.holdings.get(HoldRegister.TIME_DAY_HOUR) is None
+        assert client.holdings.get(HoldRegister.TIME_MINUTE_SECOND) is None
 
         # Successful write_holding_multi updates holdings cache without push callback
         srv.write_multi_count_override = None
