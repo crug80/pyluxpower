@@ -1231,3 +1231,46 @@ async def test_client_wraps_tcp_oserror_in_connection_error(
         assert isinstance(disconnects[0], LuxPowerConnectionError)
         assert isinstance(disconnects[0].__cause__, ConnectionResetError)
         await client.disconnect()
+
+
+async def test_client_callback_disconnect_terminates_worker_task() -> None:
+    """Calling disconnect() from an async callback exits the callback worker cleanly."""
+    received: list[dict[int, int]] = []
+
+    async def push_two_holdings(
+        _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        first = make_inverter_td_reply(
+            DeviceFunction.READ_HOLD, 21, struct.pack("<H", 128)
+        )
+        second = make_inverter_td_reply(
+            DeviceFunction.READ_HOLD, 21, struct.pack("<H", 256)
+        )
+        writer.write(first + second)
+        await writer.drain()
+        await asyncio.sleep(0.2)
+        writer.close()
+
+    async with FakeInverterServer(push_two_holdings) as srv:
+
+        async def _on_holding(updates: dict[int, int]) -> None:
+            received.append(updates)
+            await client.disconnect()
+
+        client = LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            read_timeout=0,
+            on_holding_update=_on_holding,
+        )
+        await client.connect()
+        cb_task = client._callback_task
+        assert cb_task is not None
+
+        await asyncio.wait_for(cb_task, timeout=1.0)
+        assert cb_task.done() is True
+        assert client.connected is False
+        assert client._callback_task is None
+        assert received == [{21: 128}]
