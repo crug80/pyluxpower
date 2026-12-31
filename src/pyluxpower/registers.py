@@ -807,12 +807,17 @@ class TimeSlot:
             raise LuxPowerProtocolError(
                 f"TimeSlot requires {TIME_SLOT_BYTE_LEN} bytes, got {len(data)}"
             )
-        return cls(
-            start_hour=data[0],
-            start_minute=data[1],
-            end_hour=data[2],
-            end_minute=data[3],
-        )
+        try:
+            return cls(
+                start_hour=data[0],
+                start_minute=data[1],
+                end_hour=data[2],
+                end_minute=data[3],
+            )
+        except ValueError as err:
+            raise LuxPowerProtocolError(
+                f"Invalid TimeSlot wire bytes {data.hex()}: {err}"
+            ) from err
 
     def to_bytes(self) -> bytes:
         """Encode as 4 wire bytes ``[sh, sm, eh, em]``."""

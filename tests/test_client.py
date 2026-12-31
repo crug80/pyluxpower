@@ -1274,3 +1274,22 @@ async def test_client_callback_disconnect_terminates_worker_task() -> None:
         assert client.connected is False
         assert client._callback_task is None
         assert received == [{21: 128}]
+
+
+async def test_client_invalid_rtc_time_raises_protocol_error_and_sync_recovers() -> (
+    None
+):
+    """Invalid RTC values raise LuxPowerProtocolError and sync_time repairs them."""
+    async with FakeInverterServer() as srv:
+        # Month 0 in holding register 12 (little-endian: year_offset=26, month=0)
+        srv.holdings[HoldRegister.TIME_YEAR_MONTH] = (0 << 8) | 26
+        async with LuxPowerClient(
+            "127.0.0.1", DATALOG, SERIAL, port=srv.port, read_timeout=0
+        ) as client:
+            with pytest.raises(LuxPowerProtocolError) as exc_info:
+                await client.read_time()
+            assert isinstance(exc_info.value.__cause__, ValueError)
+
+            target = datetime(2026, 12, 31, 1, 0, 0)
+            assert await client.sync_time(target) is True
+            assert await client.read_time() == target

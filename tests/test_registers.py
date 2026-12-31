@@ -684,6 +684,15 @@ def test_bitflags_timeslot_and_holding_state() -> None:
     with pytest.raises(LuxPowerProtocolError):
         TimeSlot.from_bytes(b"\x00\x01")
 
+    with pytest.raises(LuxPowerProtocolError) as exc_info:
+        TimeSlot.from_registers(0xFFFF, 0xFFFF)
+    assert isinstance(exc_info.value.__cause__, ValueError)
+
+    invalid_slot_state = HoldingState({68: 0xFFFF, 69: 0xFFFF})
+    with pytest.raises(LuxPowerProtocolError) as exc_info:
+        invalid_slot_state.get_time_slot(TimeSlotType.AC_CHARGE, 1)
+    assert isinstance(exc_info.value.__cause__, ValueError)
+
     state = HoldingState()
     assert state.get(21) is None
     assert state.register_21_flags() is None
