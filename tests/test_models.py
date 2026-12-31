@@ -6,6 +6,7 @@ from pyluxpower.const import DeviceFunction
 from pyluxpower.exceptions import LuxPowerProtocolError
 from pyluxpower.models import (
     GenericLXPModel,
+    InverterCapabilities,
     LXP6KHybridModel,
     get_inverter_model,
 )
@@ -41,6 +42,14 @@ def test_model_registry_and_capabilities() -> None:
 
     with pytest.raises(ValueError, match="Unknown inverter model"):
         get_inverter_model("unknown_model")
+
+
+def test_inverter_capabilities_positional_backward_compat() -> None:
+    caps = InverterCapabilities(
+        2, 1, True, False, False, 6000, (1, 2, 3), (0, 40), 10.0
+    )
+    assert caps.current_scale == 10.0
+    assert caps.optional_holding_banks == ()
 
 
 def test_decode_input_packet_dispatch() -> None:
