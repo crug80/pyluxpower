@@ -46,8 +46,8 @@ class InverterCapabilities:
     max_power_w: int | None
     input_banks: tuple[int, ...]
     holding_banks: tuple[int, ...]
-    optional_holding_banks: tuple[int, ...] = ()
     current_scale: float = DEFAULT_CURRENT_SCALE
+    optional_holding_banks: tuple[int, ...] = ()
 
 
 class BaseInverterModel:
@@ -109,8 +109,8 @@ class LXP6KHybridModel(BaseInverterModel):
         max_power_w=6000,
         input_banks=(1, 2, 3),
         holding_banks=HOLDING_BANK_STARTS,
-        optional_holding_banks=OPTIONAL_HOLDING_BANK_STARTS,
         current_scale=DEFAULT_CURRENT_SCALE,
+        optional_holding_banks=OPTIONAL_HOLDING_BANK_STARTS,
     )
 
 
@@ -128,8 +128,8 @@ class GenericLXPModel(BaseInverterModel):
         max_power_w=None,
         input_banks=(1, 2, 3, 4),
         holding_banks=HOLDING_BANK_STARTS,
-        optional_holding_banks=OPTIONAL_HOLDING_BANK_STARTS,
         current_scale=DEFAULT_CURRENT_SCALE,
+        optional_holding_banks=OPTIONAL_HOLDING_BANK_STARTS,
     )
 
 
