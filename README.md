@@ -43,7 +43,7 @@ asyncio.run(main())
 
 The `on_input_data` and `on_holding_update` callbacks are invoked **only** for spontaneous inverter packets, not for replies to active `poll_inputs()`, `read_*()`, or `write_*()` requests (which return results directly and still update `client.inputs` / `client.holdings`). Calling `connect()` resets both in-memory caches so stale values from a previous TCP session are never retained.
 
-`read_all_holdings()` skips individual holding register banks rejected by the inverter with `LuxPowerCommandError` for the remainder of the active TCP session (re-raising only if all banks fail, or on transport/timeout errors).
+In `read_all_holdings()`, required holding register banks (`0..199`) and any bank that has previously succeeded in the active TCP session always propagate `LuxPowerCommandError` immediately so transient rejections never leave cached values silently stale. Only unconfirmed optional banks declared in `model.capabilities.optional_holding_banks` (currently bank `200..239`) are tolerated: after 2 consecutive rejections (`UNSUPPORTED_BANK_FAILURE_THRESHOLD`), the bank is marked unsupported for the remainder of the session, exposed via the read-only `client.unsupported_holding_banks` property, and reset on the next `connect()`. Transport and timeout errors (`LuxPowerConnectionError`, `LuxPowerTimeoutError`) are always propagated.
 
 ## Development
 
