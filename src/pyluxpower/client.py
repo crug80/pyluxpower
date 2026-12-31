@@ -645,7 +645,7 @@ class LuxPowerClient:
         reg = int(register)
         async with self._command_lock:
             current_map = await self._read_holding_unlocked(reg, 1)
-            current = current_map[reg]
+            current = self._holdings.registers.get(reg, current_map[reg])
             new_value = (current | bit) if enable else (current & ~bit)
             return await self._write_holding_unlocked(reg, new_value)
 

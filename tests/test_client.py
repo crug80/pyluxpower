@@ -1482,3 +1482,52 @@ async def test_client_callback_worker_with_eager_task_factory() -> None:
             assert reentrant_updates == [{21: 128}]
     finally:
         loop.set_task_factory(previous_factory)
+
+
+async def test_client_update_holding_bit_preserves_interleaved_push() -> None:
+    """Read-modify-write uses the fresher cache value when a push arrives mid-call."""
+    written_values: list[int] = []
+
+    async def server_with_eps_push(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        decoder = PacketDecoder()
+        while chunk := await reader.read(4096):
+            for pkt in decoder.feed(chunk):
+                if not isinstance(pkt, TranslatedDataPacket):
+                    continue
+                if pkt.device_function == DeviceFunction.READ_HOLD:
+                    reply = make_inverter_td_reply(
+                        DeviceFunction.READ_HOLD, 21, struct.pack("<H", 0)
+                    )
+                    push = make_inverter_td_reply(
+                        DeviceFunction.WRITE_SINGLE, 21, struct.pack("<H", 1)
+                    )
+                    writer.write(reply + push)
+                elif pkt.device_function == DeviceFunction.WRITE_SINGLE:
+                    val = pkt.first_u16()
+                    written_values.append(val)
+                    writer.write(
+                        make_inverter_td_reply(
+                            DeviceFunction.WRITE_SINGLE,
+                            pkt.register,
+                            struct.pack("<H", val),
+                        )
+                    )
+                await writer.drain()
+        writer.close()
+
+    async with (
+        FakeInverterServer(server_with_eps_push) as srv,
+        LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            read_timeout=0,
+        ) as client,
+    ):
+        result = await client.set_ac_charge(True)
+        assert written_values == [129]
+        assert result == 129
+        assert client.holdings.get(21) == 129
