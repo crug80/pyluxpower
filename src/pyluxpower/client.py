@@ -192,6 +192,11 @@ class LuxPowerClient:
         """Return the in-memory holding register cache."""
         return self._holdings
 
+    @property
+    def unsupported_holding_banks(self) -> frozenset[int]:
+        """Return holding bank start registers skipped as unsupported this session."""
+        return frozenset(self._unsupported_holding_banks)
+
     async def __aenter__(self) -> "LuxPowerClient":
         await self.connect()
         return self

@@ -1025,13 +1025,13 @@ async def test_client_read_all_holdings_optional_and_transient_errors() -> None:
         assert holdings.get(200) is None
         assert requested_banks == [0, 40, 80, 120, 160, 200]
         assert client._optional_bank_failures == {200: 1}
-        assert client._unsupported_holding_banks == set()
+        assert client.unsupported_holding_banks == frozenset()
 
         # Second consecutive rejection marks bank 200 unsupported for the session
         requested_banks.clear()
         await client.read_all_holdings()
         assert requested_banks == [0, 40, 80, 120, 160, 200]
-        assert client._unsupported_holding_banks == {200}
+        assert client.unsupported_holding_banks == frozenset({200})
 
         # Third poll skips bank 200
         requested_banks.clear()
@@ -1058,7 +1058,7 @@ async def test_client_read_all_holdings_optional_and_transient_errors() -> None:
         requested_banks.clear()
         with pytest.raises(LuxPowerCommandError, match="READ_HOLD_ERROR"):
             await client.read_all_holdings()
-        assert 200 not in client._unsupported_holding_banks
+        assert 200 not in client.unsupported_holding_banks
 
         # 3. P1-01 regression: transient rejection on required bank 0 after success
         # must raise instead of keeping stale cached register 21 silently
@@ -1075,7 +1075,7 @@ async def test_client_read_all_holdings_optional_and_transient_errors() -> None:
         with pytest.raises(LuxPowerCommandError, match="READ_HOLD_ERROR"):
             await client.read_all_holdings()
         assert requested_banks == [0]
-        assert 0 not in client._unsupported_holding_banks
+        assert 0 not in client.unsupported_holding_banks
 
         rejected_banks.clear()
         requested_banks.clear()
@@ -1091,7 +1091,7 @@ async def test_client_read_all_holdings_optional_and_transient_errors() -> None:
         with pytest.raises(LuxPowerCommandError, match="READ_HOLD_ERROR"):
             await client.read_all_holdings()
         assert requested_banks == [0]
-        assert client._unsupported_holding_banks == set()
+        assert client.unsupported_holding_banks == frozenset()
         await client.disconnect()
 
 
@@ -1151,7 +1151,7 @@ async def test_client_ignores_unmatched_device_errors_in_same_chunk() -> None:
         # Foreign errors interleaved during read_all_holdings never skip bank 200
         holdings = await client.read_all_holdings()
         assert holdings.get(200) == 0
-        assert client._unsupported_holding_banks == set()
+        assert client.unsupported_holding_banks == frozenset()
 
 
 async def test_client_wraps_tcp_oserror_in_connection_error(
