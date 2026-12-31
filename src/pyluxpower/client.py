@@ -264,6 +264,8 @@ class LuxPowerClient:
                 with suppress(asyncio.CancelledError):
                     await task
 
+            cb_queue = self._callback_queue
+            self._callback_queue = asyncio.Queue()
             cb_task = self._callback_task
             self._callback_task = None
             if (
@@ -274,6 +276,8 @@ class LuxPowerClient:
                 cb_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await cb_task
+            else:
+                cb_queue.put_nowait(None)
 
             await self._close_transport()
             self._fail_pending(LuxPowerConnectionError("Disconnected"))
@@ -291,8 +295,7 @@ class LuxPowerClient:
     async def _callback_loop(
         self, queue: asyncio.Queue[tuple[_Callback[Any], Any] | None]
     ) -> None:
-        current = asyncio.current_task()
-        while self._callback_task is current:
+        while self._callback_queue is queue:
             item = await queue.get()
             if item is None:
                 return
