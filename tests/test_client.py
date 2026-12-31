@@ -1392,3 +1392,93 @@ async def test_client_reply_followed_by_push_in_same_chunk_preserves_push() -> N
             {68: 500},
             {68: 600},
         ]
+
+
+async def test_client_callback_worker_with_eager_task_factory() -> None:
+    """Callback worker stays alive and exits cleanly under eager_task_factory."""
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        # 1. Spontaneous holding push and disconnect are delivered normally
+        received: list[dict[int, int]] = []
+        disconnects: list[Exception | None] = []
+        disconnected = asyncio.Event()
+
+        async def push_and_close(
+            _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            writer.write(
+                make_inverter_td_reply(
+                    DeviceFunction.READ_HOLD, 21, struct.pack("<H", 128)
+                )
+            )
+            await writer.drain()
+            writer.close()
+
+        def _on_disconnect(exc: Exception | None) -> None:
+            disconnects.append(exc)
+            disconnected.set()
+
+        async with FakeInverterServer(push_and_close) as srv:
+            client = LuxPowerClient(
+                "127.0.0.1",
+                DATALOG,
+                SERIAL,
+                port=srv.port,
+                read_timeout=0,
+                on_holding_update=received.append,
+                on_disconnect=_on_disconnect,
+            )
+            await client.connect()
+            cb_task = client._callback_task
+            assert cb_task is not None and not cb_task.done()
+
+            await asyncio.wait_for(disconnected.wait(), timeout=1.0)
+            await asyncio.wait_for(cb_task, timeout=1.0)
+            assert received == [{21: 128}]
+            assert len(disconnects) == 1
+            assert isinstance(disconnects[0], LuxPowerConnectionError)
+            await client.disconnect()
+
+        # 2. Re-entrant disconnect() from async callback stops queued stale updates
+        reentrant_updates: list[dict[int, int]] = []
+
+        async def push_two_holdings(
+            _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            first = make_inverter_td_reply(
+                DeviceFunction.READ_HOLD, 21, struct.pack("<H", 128)
+            )
+            second = make_inverter_td_reply(
+                DeviceFunction.READ_HOLD, 21, struct.pack("<H", 256)
+            )
+            writer.write(first + second)
+            await writer.drain()
+            await asyncio.sleep(0.2)
+            writer.close()
+
+        async with FakeInverterServer(push_two_holdings) as srv:
+
+            async def _on_holding(updates: dict[int, int]) -> None:
+                reentrant_updates.append(updates)
+                await client.disconnect()
+
+            client = LuxPowerClient(
+                "127.0.0.1",
+                DATALOG,
+                SERIAL,
+                port=srv.port,
+                read_timeout=0,
+                on_holding_update=_on_holding,
+            )
+            await client.connect()
+            cb_task = client._callback_task
+            assert cb_task is not None and not cb_task.done()
+
+            await asyncio.wait_for(cb_task, timeout=1.0)
+            assert cb_task.done() is True
+            assert client.connected is False
+            assert reentrant_updates == [{21: 128}]
+    finally:
+        loop.set_task_factory(previous_factory)
