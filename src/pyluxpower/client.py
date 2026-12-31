@@ -712,14 +712,19 @@ class LuxPowerClient:
             regs[HoldRegister.TIME_DAY_HOUR],
             regs[HoldRegister.TIME_MINUTE_SECOND],
         )
-        return datetime(
-            year=TIME_YEAR_EPOCH + raw[0],
-            month=raw[1],
-            day=raw[2],
-            hour=raw[3],
-            minute=raw[4],
-            second=raw[5],
-        )
+        try:
+            return datetime(
+                year=TIME_YEAR_EPOCH + raw[0],
+                month=raw[1],
+                day=raw[2],
+                hour=raw[3],
+                minute=raw[4],
+                second=raw[5],
+            )
+        except ValueError as err:
+            raise LuxPowerProtocolError(
+                f"Invalid inverter RTC registers {raw.hex()}: {err}"
+            ) from err
 
     async def read_time(self) -> datetime:
         """Read the inverter RTC clock from holding registers 12..14."""
@@ -735,9 +740,20 @@ class LuxPowerClient:
         """Synchronize inverter clock if drift exceeds ``drift_threshold_seconds``."""
         target = (now if now is not None else datetime.now()).replace(tzinfo=None)
         async with self._command_lock:
-            inverter_dt = await self._read_time_unlocked()
-            if abs((inverter_dt - target).total_seconds()) <= drift_threshold_seconds:
-                return False
+            try:
+                inverter_dt = await self._read_time_unlocked()
+            except LuxPowerProtocolError as err:
+                _LOGGER.warning(
+                    "Inverter %s reported invalid RTC time (%s); forcing time sync",
+                    self._serial,
+                    err,
+                )
+            else:
+                if (
+                    abs((inverter_dt - target).total_seconds())
+                    <= drift_threshold_seconds
+                ):
+                    return False
 
             payload = bytes(
                 (
