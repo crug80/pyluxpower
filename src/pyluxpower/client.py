@@ -360,6 +360,45 @@ class LuxPowerClient:
             self._enqueue_callback(self._on_disconnect, disconnect_error)
             self._callback_queue.put_nowait(None)
 
+    def _complete_pending_translated_reply(
+        self,
+        expected_req: TranslatedDataPacket,
+        packet: TranslatedDataPacket,
+        pending_future: asyncio.Future[Packet],
+    ) -> None:
+        if packet.device_function == DeviceFunction.READ_HOLD:
+            self._holdings.update(dict(packet.pairs()))
+        elif packet.device_function == DeviceFunction.WRITE_SINGLE:
+            expected_value = expected_req.first_u16()
+            echoed = packet.first_u16()
+            if echoed != expected_value:
+                self._holdings.registers.pop(expected_req.register, None)
+                pending_future.set_exception(
+                    LuxPowerCommandError(
+                        f"Failed to set holding register {expected_req.register}: "
+                        f"got {echoed}, expected {expected_value}"
+                    )
+                )
+                return
+            self._holdings.update({expected_req.register: echoed})
+        elif packet.device_function == DeviceFunction.WRITE_MULTI:
+            expected_count = len(expected_req.values) // 2
+            written = packet.first_u16()
+            if written != expected_count:
+                for reg in range(
+                    expected_req.register, expected_req.register + expected_count
+                ):
+                    self._holdings.registers.pop(reg, None)
+                pending_future.set_exception(
+                    LuxPowerCommandError(
+                        f"Failed to write {expected_count} holding registers at "
+                        f"{expected_req.register}: inverter confirmed {written}"
+                    )
+                )
+                return
+            self._holdings.update(dict(expected_req.pairs()))
+        pending_future.set_result(packet)
+
     async def _handle_packet(self, packet: Packet) -> None:
         if packet.datalog != self._datalog:
             _LOGGER.debug(
@@ -369,10 +408,12 @@ class LuxPowerClient:
             )
             return
 
+        expected_req: Packet | None = None
         pending_future: asyncio.Future[Packet] | None = None
         if self._pending is not None:
-            expected_req, future = self._pending
-            if not future.done() and _matches_reply(expected_req, packet):
+            candidate_req, future = self._pending
+            if not future.done() and _matches_reply(candidate_req, packet):
+                expected_req = candidate_req
                 pending_future = future
 
         if isinstance(packet, HeartbeatPacket):
@@ -410,28 +451,30 @@ class LuxPowerClient:
                     self._serial,
                 )
                 return
-            if packet.device_function == DeviceFunction.READ_INPUT:
-                if pending_future is None:
-                    try:
-                        decoded = self._model.decode_input_packet(packet)
-                    except LuxPowerProtocolError as err:
-                        _LOGGER.debug("Skipping non-bank ReadInput packet: %s", err)
-                    else:
-                        merged = self._accumulator.update(decoded)
-                        if merged is not None:
-                            self._inputs = merged
-                            self._enqueue_callback(self._on_input_data, merged)
-            elif (
-                packet.device_function
-                in (
-                    DeviceFunction.READ_HOLD,
-                    DeviceFunction.WRITE_SINGLE,
+            if pending_future is not None:
+                assert isinstance(expected_req, TranslatedDataPacket)
+                self._complete_pending_translated_reply(
+                    expected_req, packet, pending_future
                 )
-                and pending_future is None
+                return
+            if packet.device_function == DeviceFunction.READ_INPUT:
+                try:
+                    decoded = self._model.decode_input_packet(packet)
+                except LuxPowerProtocolError as err:
+                    _LOGGER.debug("Skipping non-bank ReadInput packet: %s", err)
+                else:
+                    merged = self._accumulator.update(decoded)
+                    if merged is not None:
+                        self._inputs = merged
+                        self._enqueue_callback(self._on_input_data, merged)
+            elif packet.device_function in (
+                DeviceFunction.READ_HOLD,
+                DeviceFunction.WRITE_SINGLE,
             ):
                 pairs = dict(packet.pairs())
                 self._holdings.update(pairs)
                 self._enqueue_callback(self._on_holding_update, pairs)
+            return
 
         if pending_future is not None:
             pending_future.set_result(packet)
@@ -510,9 +553,7 @@ class LuxPowerClient:
         )
         reply = await self._send_and_wait_unlocked(packet)
         assert isinstance(reply, TranslatedDataPacket)
-        pairs = dict(reply.pairs())
-        self._holdings.update(pairs)
-        return pairs
+        return dict(reply.pairs())
 
     async def read_holding(
         self, register: int | HoldRegister, count: int = 1
@@ -567,15 +608,7 @@ class LuxPowerClient:
         )
         reply = await self._send_and_wait_unlocked(packet)
         assert isinstance(reply, TranslatedDataPacket)
-        echoed = reply.first_u16()
-        if echoed != value:
-            self._holdings.registers.pop(register, None)
-            raise LuxPowerCommandError(
-                f"Failed to set holding register {register}: "
-                f"got {echoed}, expected {value}"
-            )
-        self._holdings.update({register: echoed})
-        return echoed
+        return reply.first_u16()
 
     async def write_holding(self, register: int | HoldRegister, value: int) -> int:
         """Write a single holding register and verify the echoed value."""
@@ -586,7 +619,6 @@ class LuxPowerClient:
         _validate_u16(register, "register")
         if not values or len(values) % 2 != 0:
             raise ValueError("values must be a non-empty even number of bytes")
-        expected_count = len(values) // 2
         packet = TranslatedDataPacket(
             datalog=self._datalog,
             device_function=DeviceFunction.WRITE_MULTI,
@@ -594,18 +626,7 @@ class LuxPowerClient:
             register=register,
             values=values,
         )
-        reply = await self._send_and_wait_unlocked(packet)
-        assert isinstance(reply, TranslatedDataPacket)
-        written = reply.first_u16()
-        if written != expected_count:
-            for reg in range(register, register + expected_count):
-                self._holdings.registers.pop(reg, None)
-            raise LuxPowerCommandError(
-                f"Failed to write {expected_count} holding registers at {register}: "
-                f"inverter confirmed {written}"
-            )
-        pairs = dict(packet.pairs())
-        self._holdings.update(pairs)
+        await self._send_and_wait_unlocked(packet)
 
     async def write_holding_multi(
         self, register: int | HoldRegister, values: bytes

@@ -1293,3 +1293,102 @@ async def test_client_invalid_rtc_time_raises_protocol_error_and_sync_recovers()
             target = datetime(2026, 12, 31, 1, 0, 0)
             assert await client.sync_time(target) is True
             assert await client.read_time() == target
+
+
+async def test_client_reply_followed_by_push_in_same_chunk_preserves_push() -> None:
+    """Spontaneous holding push in the same TCP chunk beats the preceding reply."""
+    updates: list[dict[int, int]] = []
+    step = 0
+
+    async def server_reply_plus_push(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal step
+        decoder = PacketDecoder()
+        while chunk := await reader.read(4096):
+            for pkt in decoder.feed(chunk):
+                if not isinstance(pkt, TranslatedDataPacket):
+                    continue
+                step += 1
+                if step == 1:
+                    reply = make_inverter_td_reply(
+                        DeviceFunction.READ_HOLD, 21, struct.pack("<H", 100)
+                    )
+                    push = make_inverter_td_reply(
+                        DeviceFunction.WRITE_SINGLE, 21, struct.pack("<H", 200)
+                    )
+                elif step == 2:
+                    reply = make_inverter_td_reply(
+                        DeviceFunction.WRITE_SINGLE, 21, struct.pack("<H", 150)
+                    )
+                    push = make_inverter_td_reply(
+                        DeviceFunction.WRITE_SINGLE, 21, struct.pack("<H", 300)
+                    )
+                elif step == 3:
+                    reply = make_inverter_td_reply(
+                        DeviceFunction.WRITE_SINGLE, 21, struct.pack("<H", 999)
+                    )
+                    push = make_inverter_td_reply(
+                        DeviceFunction.WRITE_SINGLE, 21, struct.pack("<H", 400)
+                    )
+                elif step == 4:
+                    reply = make_inverter_td_reply(
+                        DeviceFunction.WRITE_MULTI, 68, struct.pack("<H", 2)
+                    )
+                    push = make_inverter_td_reply(
+                        DeviceFunction.WRITE_SINGLE, 68, struct.pack("<H", 500)
+                    )
+                else:
+                    reply = make_inverter_td_reply(
+                        DeviceFunction.WRITE_MULTI, 68, struct.pack("<H", 1)
+                    )
+                    push = make_inverter_td_reply(
+                        DeviceFunction.WRITE_SINGLE, 68, struct.pack("<H", 600)
+                    )
+                writer.write(reply + push)
+                await writer.drain()
+        writer.close()
+
+    async with (
+        FakeInverterServer(server_reply_plus_push) as srv,
+        LuxPowerClient(
+            "127.0.0.1",
+            DATALOG,
+            SERIAL,
+            port=srv.port,
+            read_timeout=0,
+            on_holding_update=updates.append,
+        ) as client,
+    ):
+        # 1. READ_HOLD reply (100) followed by spontaneous push (200)
+        assert await client.read_holding(21) == {21: 100}
+        assert client.holdings.get(21) == 200
+
+        # 2. Valid WRITE_SINGLE echo (150) followed by spontaneous push (300)
+        assert await client.write_holding(21, 150) == 150
+        assert client.holdings.get(21) == 300
+
+        # 3. Mismatched WRITE_SINGLE echo (999) followed by push (400)
+        with pytest.raises(LuxPowerCommandError, match="got 999, expected 150"):
+            await client.write_holding(21, 150)
+        assert client.holdings.get(21) == 400
+
+        # 4. Valid WRITE_MULTI count (2) followed by push on reg 68 (500)
+        await client.write_holding_multi(68, struct.pack("<HH", 10, 20))
+        assert client.holdings.get(68) == 500
+        assert client.holdings.get(69) == 20
+
+        # 5. Mismatched WRITE_MULTI count (1) followed by push on reg 68 (600)
+        with pytest.raises(LuxPowerCommandError, match="confirmed 1"):
+            await client.write_holding_multi(68, struct.pack("<HH", 10, 20))
+        assert client.holdings.get(68) == 600
+        assert client.holdings.get(69) is None
+
+        await asyncio.sleep(0.01)
+        assert updates == [
+            {21: 200},
+            {21: 300},
+            {21: 400},
+            {68: 500},
+            {68: 600},
+        ]
